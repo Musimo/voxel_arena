@@ -1,0 +1,17 @@
+[package]
+name = "gpu-greedymesh"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+vulkano = "=0.35"
+vulkano-shaders = "=0.35"
+vulkano-util = "0.35"
+
+glam = { version = "0.28", features = ["serde"] }
+rand = "0.9.1"
+rayon = "1.10"
+
+[profile.release]
+lto = true
+codegen-units = 1

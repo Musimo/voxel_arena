@@ -1,4 +1,4 @@
-// gpu_mesher.rs - полная версия с работающим visual режимом
+// gpu_mesher.rs - с улучшенным CPU/GPU overlap
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -32,8 +32,8 @@ use crate::visualizer::Rect;
 
 mod unified_shader {
     vulkano_shaders::shader! {
-                ty: "compute",
-                src: r"
+            ty: "compute",
+            src: r"
 #version 450
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -52,7 +52,6 @@ void main() {
     uint plane_idx = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
 
-    // PHASE 0: Load plane data
     if (tid < 32) {
         s_plane[tid] = planes[plane_idx * 32 + tid];
         s_stripe_count[tid] = 0;
@@ -60,7 +59,6 @@ void main() {
 
     barrier();
 
-    // PHASE 1: Vertical Scan
     if (tid < 32) {
         uint col = tid;
         uint bits = s_plane[col];
@@ -94,7 +92,6 @@ void main() {
 
     barrier();
 
-    // PHASE 2: Horizontal Merge
     uint local_area = 0;
 
     for (uint iter = 0; iter < 2; iter++) {
@@ -161,7 +158,6 @@ void main() {
         local_area += w * sh;
     }
 
-    // PHASE 3: Parallel Reduction
     s_area_partial[tid] = local_area;
 
     barrier();
@@ -178,7 +174,7 @@ void main() {
     }
 }
 "
-            }
+        }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -216,7 +212,7 @@ struct BufferSet {
     area_sums_buffer: Subbuffer<[u32]>,
 
     planes_staging: Subbuffer<[u32]>,
-    rects_staging: Subbuffer<[[u32; 4]]>, // Для visual режима
+    rects_staging: Subbuffer<[[u32; 4]]>,
     counters_staging: Subbuffer<[u32]>,
     area_sums_staging: Subbuffer<[u32]>,
 
@@ -257,7 +253,6 @@ impl GpuMesher {
         )
         .unwrap();
 
-        // rects_buffer теперь с TRANSFER_SRC для visual режима
         let rects_buffer: Subbuffer<[[u32; 4]]> = Buffer::new_slice(
             memory_allocator.clone(),
             BufferCreateInfo {
@@ -319,7 +314,6 @@ impl GpuMesher {
         )
         .unwrap();
 
-        // Staging для rects (только для visual режима, маленький)
         let rects_staging: Subbuffer<[[u32; 4]]> = Buffer::new_slice(
             memory_allocator.clone(),
             BufferCreateInfo {
@@ -331,7 +325,7 @@ impl GpuMesher {
                     | MemoryTypeFilter::HOST_RANDOM_ACCESS,
                 ..Default::default()
             },
-            512, // Достаточно для одного plane
+            512,
         )
         .unwrap();
 
@@ -498,7 +492,6 @@ impl GpuMesher {
             "💾 GPU Memory: {:.2} MB (x2 for double buffering)",
             gpu_mem as f64 / 1024.0 / 1024.0
         );
-        println!("🚀 Unified shader + fast memcpy staging");
 
         GpuMesher {
             device,
@@ -519,7 +512,6 @@ impl GpuMesher {
         (planes + rects + counters + area_sums + staging) * 2
     }
 
-    /// Command buffer для batch режима (без копирования rects обратно)
     fn build_command_buffer_batch(
         &self,
         buffer_set: &BufferSet,
@@ -532,7 +524,6 @@ impl GpuMesher {
         )
         .unwrap();
 
-        // Upload
         builder
             .copy_buffer(CopyBufferInfo::buffers(
                 buffer_set
@@ -568,7 +559,6 @@ impl GpuMesher {
             ))
             .unwrap();
 
-        // Compute
         builder
             .bind_pipeline_compute(self.pipeline.clone())
             .unwrap()
@@ -581,7 +571,6 @@ impl GpuMesher {
             .unwrap();
         unsafe { builder.dispatch([batch_size as u32, 1, 1]) }.unwrap();
 
-        // Download (только counters и area_sums)
         builder
             .copy_buffer(CopyBufferInfo::buffers(
                 buffer_set
@@ -609,7 +598,6 @@ impl GpuMesher {
         builder.build().unwrap()
     }
 
-    /// Command buffer для single plane режима (с копированием rects)
     fn build_command_buffer_single(&self, buffer_set: &BufferSet) -> Arc<PrimaryAutoCommandBuffer> {
         let mut builder = AutoCommandBufferBuilder::primary(
             self.command_buffer_allocator.clone(),
@@ -618,7 +606,6 @@ impl GpuMesher {
         )
         .unwrap();
 
-        // Upload 1 plane
         builder
             .copy_buffer(CopyBufferInfo::buffers(
                 buffer_set.planes_staging.clone().slice(0..32),
@@ -636,7 +623,6 @@ impl GpuMesher {
             ))
             .unwrap();
 
-        // Compute 1 workgroup
         builder
             .bind_pipeline_compute(self.pipeline.clone())
             .unwrap()
@@ -649,7 +635,6 @@ impl GpuMesher {
             .unwrap();
         unsafe { builder.dispatch([1, 1, 1]) }.unwrap();
 
-        // Download counter, area_sum, И rects!
         builder
             .copy_buffer(CopyBufferInfo::buffers(
                 buffer_set.counters_buffer.clone().slice(0..1),
@@ -702,13 +687,11 @@ impl GpuMesher {
         (total_rects, total_area)
     }
 
-    /// Обработка одного plane с возвратом всех прямоугольников
     pub fn process_plane(&self, plane: &[u32; 32]) -> MeshResult {
         let total_start = Instant::now();
 
         let buffer_set = &self.buffer_sets[0];
 
-        // Upload single plane
         {
             let mut staging = buffer_set.planes_staging.write().unwrap();
             staging[..32].copy_from_slice(plane);
@@ -722,7 +705,6 @@ impl GpuMesher {
             staging[0] = 0;
         }
 
-        // Build and execute
         let command_buffer = self.build_command_buffer_single(buffer_set);
 
         let gpu_start = Instant::now();
@@ -737,12 +719,11 @@ impl GpuMesher {
 
         let gpu_time = gpu_start.elapsed();
 
-        // Read results
         let rect_count = buffer_set.counters_staging.read().unwrap()[0] as usize;
         let rect_count = rect_count.min(512);
 
         let rects_data = buffer_set.rects_staging.read().unwrap();
-        let rects: Vec<Rect> = rects_data[..rect_count].iter().map(|r| *r).collect();
+        let rects: Vec<Rect> = rects_data[..rect_count].iter().copied().collect();
 
         let total_time = total_start.elapsed();
 
@@ -754,6 +735,7 @@ impl GpuMesher {
         }
     }
 
+    /// Улучшенный pipeline с лучшим CPU/GPU overlap
     pub fn process_all_benchmark(&self, planes: &[[u32; 32]]) -> BatchResult {
         let total_start = Instant::now();
 
@@ -777,35 +759,31 @@ impl GpuMesher {
         let mut download_time_total = 0.0;
 
         type PendingFuture = FenceSignalFuture<Box<dyn GpuFuture>>;
-        let mut pending: Option<(PendingFuture, usize, usize)> = None;
-
-        let gpu_start = Instant::now();
+        let mut pending: [Option<(PendingFuture, usize)>; 2] = [None, None];
 
         for (chunk_idx, chunk) in chunks.iter().enumerate() {
             let buffer_idx = chunk_idx % 2;
             let buffer_set = &self.buffer_sets[buffer_idx];
             let batch_size = chunk.len();
 
-            if let Some((future, prev_idx, prev_size)) = pending.take() {
-                if prev_idx == buffer_idx {
-                    future.wait(None).unwrap();
+            // Ждём ТОЛЬКО если этот конкретный buffer занят
+            if let Some((future, prev_size)) = pending[buffer_idx].take() {
+                future.wait(None).unwrap();
 
-                    let read_start = Instant::now();
-                    let (rects, area) =
-                        self.read_from_buffer_set(&self.buffer_sets[prev_idx], prev_size);
-                    download_time_total += read_start.elapsed().as_secs_f64() * 1000.0;
+                let read_start = Instant::now();
+                let (rects, area) = self.read_from_buffer_set(buffer_set, prev_size);
+                download_time_total += read_start.elapsed().as_secs_f64() * 1000.0;
 
-                    total_rects += rects;
-                    total_rect_area += area;
-                } else {
-                    pending = Some((future, prev_idx, prev_size));
-                }
+                total_rects += rects;
+                total_rect_area += area;
             }
 
+            // Upload ПОКА другой buffer на GPU
             let upload_start = Instant::now();
             self.upload_to_buffer_set(buffer_set, chunk);
             upload_time_total += upload_start.elapsed().as_secs_f64() * 1000.0;
 
+            // Submit сразу, не ждём
             let command_buffer = self.build_command_buffer_batch(buffer_set, batch_size);
 
             let future = sync::now(self.device.clone())
@@ -815,34 +793,24 @@ impl GpuMesher {
                 .then_signal_fence_and_flush()
                 .unwrap();
 
-            if let Some((prev_future, prev_idx, prev_size)) = pending.take() {
-                prev_future.wait(None).unwrap();
+            pending[buffer_idx] = Some((future, batch_size));
+        }
+
+        // Дождаться оба pending
+        for buffer_idx in 0..2 {
+            if let Some((future, batch_size)) = pending[buffer_idx].take() {
+                future.wait(None).unwrap();
 
                 let read_start = Instant::now();
                 let (rects, area) =
-                    self.read_from_buffer_set(&self.buffer_sets[prev_idx], prev_size);
+                    self.read_from_buffer_set(&self.buffer_sets[buffer_idx], batch_size);
                 download_time_total += read_start.elapsed().as_secs_f64() * 1000.0;
 
                 total_rects += rects;
                 total_rect_area += area;
             }
-
-            pending = Some((future, buffer_idx, batch_size));
         }
 
-        if let Some((future, buffer_idx, batch_size)) = pending {
-            future.wait(None).unwrap();
-
-            let read_start = Instant::now();
-            let (rects, area) =
-                self.read_from_buffer_set(&self.buffer_sets[buffer_idx], batch_size);
-            download_time_total += read_start.elapsed().as_secs_f64() * 1000.0;
-
-            total_rects += rects;
-            total_rect_area += area;
-        }
-
-        let gpu_time = gpu_start.elapsed();
         let total_time = total_start.elapsed();
 
         let upload_bytes = planes.len() * 32 * 4;
@@ -851,7 +819,7 @@ impl GpuMesher {
         BatchResult {
             total_rects,
             total_rect_area,
-            gpu_time_ms: gpu_time.as_secs_f64() * 1000.0,
+            gpu_time_ms: total_time.as_secs_f64() * 1000.0,
             total_time_ms: total_time.as_secs_f64() * 1000.0,
             upload_time_ms: upload_time_total,
             download_time_ms: download_time_total,

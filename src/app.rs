@@ -1,0 +1,653 @@
+// app.rs — Основное приложение с 1 draw call
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use glam::Vec3;
+use vulkano::{
+    Validated, VulkanError, VulkanLibrary,
+    buffer::{Buffer, BufferCreateInfo, BufferUsage, Subbuffer},
+    device::{
+        Device, DeviceCreateInfo, DeviceExtensions, DeviceFeatures, Queue, QueueCreateInfo,
+        QueueFlags, physical::PhysicalDeviceType,
+    },
+    format::Format,
+    image::{Image, ImageCreateInfo, ImageType, ImageUsage, view::ImageView},
+    instance::{Instance, InstanceCreateFlags, InstanceCreateInfo},
+    memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator},
+    swapchain::{self, PresentMode, Surface, Swapchain, SwapchainCreateInfo, SwapchainPresentInfo},
+    sync::{self, GpuFuture},
+};
+use winit::{
+    application::ApplicationHandler,
+    dpi::PhysicalSize,
+    event::{DeviceEvent, ElementState, KeyEvent, WindowEvent},
+    event_loop::ActiveEventLoop,
+    keyboard::{KeyCode, PhysicalKey},
+    window::{Window, WindowId},
+};
+
+use crate::chunk::ChunkBinary;
+use crate::chunk_renderer::ChunkRenderer;
+use crate::gpu_batch_mesher::{GpuBatchMesher, GpuWorldBuffers};
+use crate::shaders::vs;
+use crate::{camera::Camera, simplex_noise::SimplexNoise};
+
+struct VulkanContext {
+    #[allow(dead_code)]
+    instance: Arc<Instance>,
+    device: Arc<Device>,
+    queue: Arc<Queue>,
+    memory_allocator: Arc<StandardMemoryAllocator>,
+    surface: Arc<Surface>,
+    swapchain: Arc<Swapchain>,
+    swapchain_images: Vec<Arc<ImageView>>,
+    depth_buffer: Arc<ImageView>,
+    renderer: ChunkRenderer,
+}
+
+pub struct App {
+    vulkan: Option<VulkanContext>,
+    window: Option<Arc<Window>>,
+
+    // Данные мира
+    chunks: Option<Vec<Vec<ChunkBinary>>>,
+    world_buffers: Option<GpuWorldBuffers>,
+
+    // GPU batch mesher
+    batch_mesher: Option<GpuBatchMesher>,
+
+    // Camera & Input
+    camera: Camera,
+    cursor_captured: bool,
+
+    // Timing
+    last_frame_time: Instant,
+    frame_count: u32,
+    fps_timer: Instant,
+    current_fps: u32,
+
+    // State
+    recreate_swapchain: bool,
+    previous_frame_end: Option<Box<dyn GpuFuture>>,
+    initialized: bool,
+    render_distance: usize,
+}
+
+impl App {
+    pub fn new(render_distance: usize) -> Self {
+        App {
+            vulkan: None,
+            window: None,
+            chunks: None,
+            world_buffers: None,
+            batch_mesher: None,
+            camera: Camera::new(Vec3::new(32.0, 50.0, 32.0), 1.0),
+            cursor_captured: false,
+            last_frame_time: Instant::now(),
+            frame_count: 0,
+            fps_timer: Instant::now(),
+            current_fps: 0,
+            recreate_swapchain: false,
+            previous_frame_end: None,
+            initialized: false,
+            render_distance,
+        }
+    }
+
+    fn initialize_vulkan(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>) {
+        let library = VulkanLibrary::new().expect("Failed to load Vulkan");
+        let required_extensions = Surface::required_extensions(event_loop).unwrap();
+
+        let instance = Instance::new(
+            library,
+            InstanceCreateInfo {
+                flags: InstanceCreateFlags::ENUMERATE_PORTABILITY,
+                enabled_extensions: required_extensions,
+                ..Default::default()
+            },
+        )
+        .expect("Failed to create Vulkan instance");
+
+        let surface = Surface::from_window(instance.clone(), window.clone()).unwrap();
+
+        let device_extensions = DeviceExtensions {
+            khr_swapchain: true,
+            ..DeviceExtensions::empty()
+        };
+
+        let device_features = DeviceFeatures {
+            multi_draw_indirect: true,
+            shader_draw_parameters: true,
+            ..DeviceFeatures::empty()
+        };
+
+        let (physical_device, queue_family_index) = instance
+            .enumerate_physical_devices()
+            .unwrap()
+            .filter(|p| p.supported_extensions().contains(&device_extensions))
+            .filter(|p| p.supported_features().contains(&device_features))
+            .filter_map(|p| {
+                p.queue_family_properties()
+                    .iter()
+                    .enumerate()
+                    .position(|(i, q)| {
+                        q.queue_flags
+                            .intersects(QueueFlags::GRAPHICS | QueueFlags::COMPUTE)
+                            && p.surface_support(i as u32, &surface).unwrap_or(false)
+                    })
+                    .map(|i| (p, i as u32))
+            })
+            .min_by_key(|(p, _)| match p.properties().device_type {
+                PhysicalDeviceType::DiscreteGpu => 0,
+                PhysicalDeviceType::IntegratedGpu => 1,
+                _ => 2,
+            })
+            .expect("No suitable GPU found");
+
+        println!(
+            "🖥️  GPU: {} ({:?})",
+            physical_device.properties().device_name,
+            physical_device.properties().device_type
+        );
+
+        let (device, mut queues) = Device::new(
+            physical_device.clone(),
+            DeviceCreateInfo {
+                enabled_extensions: device_extensions,
+                enabled_features: device_features,
+                queue_create_infos: vec![QueueCreateInfo {
+                    queue_family_index,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("Failed to create device");
+
+        let queue = queues.next().unwrap();
+        let memory_allocator = Arc::new(StandardMemoryAllocator::new_default(device.clone()));
+
+        let surface_capabilities = physical_device
+            .surface_capabilities(&surface, Default::default())
+            .unwrap();
+
+        let image_format = physical_device
+            .surface_formats(&surface, Default::default())
+            .unwrap()[0]
+            .0;
+
+        let window_size = window.inner_size();
+
+        let (swapchain, images) = Swapchain::new(
+            device.clone(),
+            surface.clone(),
+            SwapchainCreateInfo {
+                min_image_count: surface_capabilities.min_image_count.max(2),
+                image_format,
+                image_extent: window_size.into(),
+                image_usage: ImageUsage::COLOR_ATTACHMENT,
+                present_mode: PresentMode::Fifo,
+                composite_alpha: surface_capabilities
+                    .supported_composite_alpha
+                    .into_iter()
+                    .next()
+                    .unwrap(),
+                ..Default::default()
+            },
+        )
+        .expect("Failed to create swapchain");
+
+        let swapchain_images: Vec<_> = images
+            .into_iter()
+            .map(|image| ImageView::new_default(image).unwrap())
+            .collect();
+
+        let depth_buffer = ImageView::new_default(
+            Image::new(
+                memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::D32_SFLOAT,
+                    extent: [window_size.width, window_size.height, 1],
+                    usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        self.camera.aspect_ratio = window_size.width as f32 / window_size.height as f32;
+
+        let renderer = ChunkRenderer::new(queue.clone(), memory_allocator.clone(), image_format);
+
+        // GPU Batch Mesher
+        self.batch_mesher = Some(GpuBatchMesher::new(
+            device.clone(),
+            queue.clone(),
+            memory_allocator.clone(),
+            100_000,
+        ));
+
+        self.vulkan = Some(VulkanContext {
+            instance,
+            device,
+            queue,
+            memory_allocator,
+            surface,
+            swapchain,
+            swapchain_images,
+            depth_buffer,
+            renderer,
+        });
+
+        self.window = Some(window);
+    }
+
+    fn generate_terrain(&mut self) {
+        let chunks_per_axis = self.render_distance;
+        println!(
+            "🌍 Generating terrain ({}x{} = {} chunks)...",
+            chunks_per_axis,
+            chunks_per_axis,
+            chunks_per_axis * chunks_per_axis
+        );
+
+        // Создаём генератор шума с сидом мира
+        let simplex_noise = SimplexNoise::new(0 as i32);
+
+        // Параметры генерации
+        let octaves = 4; // Количество октав (детализация)
+        let persistence = 0.5f32; // Затухание амплитуды
+        let frequency = 0.01f32; // Базовая частота (меньше = более плавный рельеф)
+        let min_height = 10; // Минимальная высота террейна
+        let max_height = 28; // Максимальная высота (оставляем запас до 31)
+
+        let mut chunks = Vec::with_capacity(chunks_per_axis);
+
+        for cx in 0..chunks_per_axis {
+            let mut row = Vec::with_capacity(chunks_per_axis);
+            for cz in 0..chunks_per_axis {
+                let mut chunk = ChunkBinary::new();
+
+                for x in 0..32 {
+                    for z in 0..32 {
+                        let world_x = (cx * 32 + x) as i32;
+                        let world_z = (cz * 32 + z) as i32;
+
+                        // Генерируем высоту через Simplex Noise
+                        let height = simplex_noise.generate_point_2d(
+                            world_x,
+                            world_z,
+                            octaves,
+                            persistence,
+                            frequency,
+                            min_height,
+                            max_height,
+                        );
+
+                        // Ограничиваем высоту в пределах чанка (0-31)
+                        let clamped_height = (height as usize).clamp(0, 31);
+                        chunk.set_column_height(x, z, clamped_height);
+                    }
+                }
+
+                row.push(chunk);
+            }
+            chunks.push(row);
+        }
+
+        self.chunks = Some(chunks);
+        println!(
+            "   ✓ Terrain data generated with Simplex Noise (seed: {})",
+            0
+        );
+    }
+
+    fn remesh_chunks(&mut self) {
+        let mesher = self.batch_mesher.as_ref().unwrap();
+        let chunks = self.chunks.as_ref().unwrap();
+
+        let chunk_count = chunks.len() * chunks[0].len();
+        println!("🔧 Remeshing {} chunks...", chunk_count);
+        let start = Instant::now();
+
+        let buffers = mesher.mesh_grid(chunks);
+
+        println!("   ✓ Meshed in {:?}", start.elapsed());
+        println!("   Total quads: {}", buffers.total_quads);
+        println!("   Draw calls: 1");
+
+        self.world_buffers = Some(buffers);
+    }
+
+    fn generate_world(&mut self) {
+        self.generate_terrain();
+        self.remesh_chunks();
+    }
+
+    fn handle_keyboard(&mut self, key: KeyCode, pressed: bool) {
+        match key {
+            KeyCode::KeyW => self.camera.move_forward = pressed,
+            KeyCode::KeyS => self.camera.move_backward = pressed,
+            KeyCode::KeyA => self.camera.move_left = pressed,
+            KeyCode::KeyD => self.camera.move_right = pressed,
+            KeyCode::Space => self.camera.move_up = pressed,
+            KeyCode::ShiftLeft => self.camera.move_down = pressed,
+
+            KeyCode::KeyQ if pressed => {
+                self.camera.speed = (self.camera.speed * 0.5).max(1.0);
+                println!("🚀 Camera speed: {:.1}", self.camera.speed);
+            }
+            KeyCode::KeyE if pressed => {
+                self.camera.speed = (self.camera.speed * 2.0).min(10000.0);
+                println!("🚀 Camera speed: {:.1}", self.camera.speed);
+            }
+
+            KeyCode::Escape if pressed => {
+                if let Some(window) = &self.window {
+                    self.cursor_captured = false;
+                    window.set_cursor_visible(true);
+                    let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+                }
+            }
+
+            KeyCode::KeyR if pressed => {
+                println!();
+                self.remesh_chunks();
+            }
+
+            KeyCode::KeyG if pressed => {
+                println!();
+                self.generate_world();
+            }
+
+            KeyCode::Equal if pressed => {
+                self.render_distance += 2;
+                println!(
+                    "📦 Render distance: {} ({} chunks) - press G to apply",
+                    self.render_distance,
+                    self.render_distance * self.render_distance
+                );
+            }
+            KeyCode::Minus if pressed => {
+                self.render_distance = self.render_distance.saturating_sub(2).max(1);
+                println!(
+                    "📦 Render distance: {} ({} chunks) - press G to apply",
+                    self.render_distance,
+                    self.render_distance * self.render_distance
+                );
+            }
+
+            _ => {}
+        }
+    }
+
+    fn capture_cursor(&mut self) {
+        if let Some(window) = &self.window {
+            self.cursor_captured = true;
+            window.set_cursor_visible(false);
+            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::Confined);
+        }
+    }
+
+    fn recreate_swapchain(&mut self) {
+        let vulkan = self.vulkan.as_mut().unwrap();
+        let window = self.window.as_ref().unwrap();
+
+        let window_size = window.inner_size();
+        if window_size.width == 0 || window_size.height == 0 {
+            return;
+        }
+
+        let (new_swapchain, new_images) = vulkan
+            .swapchain
+            .recreate(SwapchainCreateInfo {
+                image_extent: window_size.into(),
+                ..vulkan.swapchain.create_info()
+            })
+            .expect("Failed to recreate swapchain");
+
+        vulkan.swapchain = new_swapchain;
+        vulkan.swapchain_images = new_images
+            .into_iter()
+            .map(|image| ImageView::new_default(image).unwrap())
+            .collect();
+
+        vulkan.depth_buffer = ImageView::new_default(
+            Image::new(
+                vulkan.memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::D32_SFLOAT,
+                    extent: [window_size.width, window_size.height, 1],
+                    usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        self.camera.aspect_ratio = window_size.width as f32 / window_size.height as f32;
+        self.recreate_swapchain = false;
+    }
+
+    fn render(&mut self) {
+        let vulkan = match &self.vulkan {
+            Some(v) => v,
+            None => return,
+        };
+
+        let world_buffers = match &self.world_buffers {
+            Some(b) => b,
+            None => return,
+        };
+
+        if let Some(mut future) = self.previous_frame_end.take() {
+            future.cleanup_finished();
+        }
+
+        if self.recreate_swapchain {
+            self.recreate_swapchain();
+            return;
+        }
+
+        let (image_index, suboptimal, acquire_future) =
+            match swapchain::acquire_next_image(vulkan.swapchain.clone(), None) {
+                Ok(r) => r,
+                Err(Validated::Error(VulkanError::OutOfDate)) => {
+                    self.recreate_swapchain = true;
+                    return;
+                }
+                Err(e) => panic!("Failed to acquire next image: {e}"),
+            };
+
+        if suboptimal {
+            self.recreate_swapchain = true;
+        }
+
+        let mvp_data = vs::MVP_Data {
+            model: self.camera.model_matrix().to_cols_array_2d(),
+            view: self.camera.view_matrix().to_cols_array_2d(),
+            projection: self.camera.projection_matrix().to_cols_array_2d(),
+            camera_pos: [
+                self.camera.position.x,
+                self.camera.position.y,
+                self.camera.position.z,
+                0.0,
+            ],
+        };
+
+        let mvp_buffer: Subbuffer<vs::MVP_Data> = Buffer::from_data(
+            vulkan.memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::UNIFORM_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            mvp_data,
+        )
+        .unwrap();
+
+        let future = sync::now(vulkan.device.clone())
+            .join(acquire_future)
+            .boxed();
+
+        let after_render = vulkan.renderer.render(
+            future,
+            vulkan.swapchain_images[image_index as usize].clone(),
+            vulkan.depth_buffer.clone(),
+            mvp_buffer,
+            world_buffers,
+        );
+
+        let present_future = after_render
+            .then_swapchain_present(
+                vulkan.queue.clone(),
+                SwapchainPresentInfo::swapchain_image_index(vulkan.swapchain.clone(), image_index),
+            )
+            .then_signal_fence_and_flush();
+
+        match present_future {
+            Ok(future) => {
+                self.previous_frame_end = Some(future.boxed());
+            }
+            Err(Validated::Error(VulkanError::OutOfDate)) => {
+                self.recreate_swapchain = true;
+                self.previous_frame_end = Some(sync::now(vulkan.device.clone()).boxed());
+            }
+            Err(e) => {
+                println!("Failed to present: {e}");
+                self.previous_frame_end = Some(sync::now(vulkan.device.clone()).boxed());
+            }
+        }
+
+        self.frame_count += 1;
+        if self.fps_timer.elapsed().as_secs_f32() >= 1.0 {
+            self.current_fps = self.frame_count;
+            self.frame_count = 0;
+            self.fps_timer = Instant::now();
+
+            if let Some(window) = &self.window {
+                window.set_title(&format!(
+                    "Chunk Renderer | FPS: {} | Pos: ({:.1}, {:.1}, {:.1}) | Chunks: {}",
+                    self.current_fps,
+                    self.camera.position.x,
+                    self.camera.position.y,
+                    self.camera.position.z,
+                    self.render_distance * self.render_distance
+                ));
+            }
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.initialized {
+            return;
+        }
+
+        let window_attributes = Window::default_attributes()
+            .with_title("Chunk Renderer - Loading...")
+            .with_inner_size(PhysicalSize::new(1280, 720));
+
+        let window = Arc::new(event_loop.create_window(window_attributes).unwrap());
+
+        self.initialize_vulkan(event_loop, window);
+        self.generate_world();
+        self.initialized = true;
+
+        println!();
+        println!("═══════════════════════════════════════════════════════════════");
+        println!("  🎮 CONTROLS:");
+        println!("     WASD       - Move");
+        println!("     Space      - Up");
+        println!("     Shift      - Down");
+        println!("     Q/E        - Decrease/Increase speed");
+        println!("     Mouse      - Look around (click to capture)");
+        println!("     Escape     - Release cursor");
+        println!("     R          - Remesh only (fast)");
+        println!("     G          - Regenerate world (terrain + mesh)");
+        println!("     +/-        - Change render distance");
+        println!("═══════════════════════════════════════════════════════════════");
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+            }
+
+            WindowEvent::Resized(_) => {
+                self.recreate_swapchain = true;
+            }
+
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(key),
+                        state,
+                        ..
+                    },
+                ..
+            } => {
+                self.handle_keyboard(key, state == ElementState::Pressed);
+            }
+
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                if !self.cursor_captured {
+                    self.capture_cursor();
+                }
+            }
+
+            WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let delta_time = now.duration_since(self.last_frame_time).as_secs_f32();
+                self.last_frame_time = now;
+
+                self.camera.update(delta_time);
+                self.render();
+            }
+
+            _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            if self.cursor_captured {
+                self.camera.process_mouse(dx, dy);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new(8)
+    }
+}

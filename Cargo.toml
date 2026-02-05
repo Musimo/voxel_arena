@@ -4,14 +4,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-vulkano = "=0.35"
-vulkano-shaders = "=0.35"
+vulkano = "0.35"
+vulkano-shaders = "0.35"
 vulkano-util = "0.35"
-
-glam = { version = "0.28", features = ["serde"] }
-rand = "0.9.1"
+winit = "0.30"
+glam = "0.28"
+bytemuck = { version = "1.14", features = ["derive"] }
 rayon = "1.10"
+rand = "0.9"
 
 [profile.release]
+opt-level = 3
 lto = true
-codegen-units = 1

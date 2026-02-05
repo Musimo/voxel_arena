@@ -32,149 +32,163 @@ use crate::visualizer::Rect;
 
 mod unified_shader {
     vulkano_shaders::shader! {
-            ty: "compute",
-            src: r"
+                        ty: "compute",
+                        src: r"
 #version 450
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer Planes { uint planes[]; };
-layout(set = 0, binding = 1) buffer Rects { uvec4 rects[]; };
-layout(set = 0, binding = 2) buffer Counters { uint rect_counts[]; };
-layout(set = 0, binding = 3) buffer AreaSums { uint area_sums[]; };
+layout(set = 0, binding = 0) readonly buffer ChunkData {
+    uint chunk_columns[];
+};
+
+layout(set = 0, binding = 1) buffer OutputQuads {
+    uint quads[];
+};
+
+layout(set = 0, binding = 2) buffer QuadCounts {
+    uint counts[];
+};
+
+const uint MAX_QUADS_PER_FACE = 2048u;
 
 shared uint s_plane[32];
-shared uint s_stripe_packed[32][16];
-shared uint s_stripe_count[32];
-shared uint s_area_partial[256];
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ИЗМЕНЕНИЕ: packQuad БЕЗ face — освобождаем биты 25-31 для block_type/AO
+// ═══════════════════════════════════════════════════════════════════════════
+uint packQuad(uint x, uint y, uint z, uint w, uint h) {
+    return (x & 31u)
+         | ((y & 31u) << 5)
+         | ((z & 31u) << 10)
+         | (((w - 1u) & 31u) << 15)
+         | (((h - 1u) & 31u) << 20);
+    // bits 25-31: свободны (7 бит для block_type, AO, etc.)
+}
+
+uint trailingOnes(uint x) {
+    if (x == 0xFFFFFFFFu) return 32u;
+    if (x == 0u) return 0u;
+    int pos = findLSB(~x);
+    return (pos < 0) ? 32u : uint(pos);
+}
 
 void main() {
-    uint plane_idx = gl_WorkGroupID.x;
+    uint face = gl_WorkGroupID.x;
+    uint slice_idx = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
 
-    if (tid < 32) {
-        s_plane[tid] = planes[plane_idx * 32 + tid];
-        s_stripe_count[tid] = 0;
+    uint quads_base = face * MAX_QUADS_PER_FACE;
+
+    // PHASE 1: Вычислить видимые грани
+    uint visible_bits = 0u;
+
+    if (face == 0u) {
+        uint col_here = chunk_columns[slice_idx * 32u + tid];
+        uint col_next = (slice_idx < 31u) ? chunk_columns[(slice_idx + 1u) * 32u + tid] : 0u;
+        visible_bits = col_here & ~col_next;
+    }
+    else if (face == 1u) {
+        uint col_here = chunk_columns[slice_idx * 32u + tid];
+        uint col_prev = (slice_idx > 0u) ? chunk_columns[(slice_idx - 1u) * 32u + tid] : 0u;
+        visible_bits = col_here & ~col_prev;
+    }
+    else if (face == 2u) {
+        uint col_bits = 0u;
+        for (uint z = 0u; z < 32u; z++) {
+            uint column = chunk_columns[tid * 32u + z];
+            uint here = (column >> slice_idx) & 1u;
+            uint above = (slice_idx < 31u) ? ((column >> (slice_idx + 1u)) & 1u) : 0u;
+            if (here == 1u && above == 0u) {
+                col_bits |= (1u << z);
+            }
+        }
+        visible_bits = col_bits;
+    }
+    else if (face == 3u) {
+        uint col_bits = 0u;
+        for (uint z = 0u; z < 32u; z++) {
+            uint column = chunk_columns[tid * 32u + z];
+            uint here = (column >> slice_idx) & 1u;
+            uint below = (slice_idx > 0u) ? ((column >> (slice_idx - 1u)) & 1u) : 0u;
+            if (here == 1u && below == 0u) {
+                col_bits |= (1u << z);
+            }
+        }
+        visible_bits = col_bits;
+    }
+    else if (face == 4u) {
+        uint col_here = chunk_columns[tid * 32u + slice_idx];
+        uint col_next = (slice_idx < 31u) ? chunk_columns[tid * 32u + (slice_idx + 1u)] : 0u;
+        visible_bits = col_here & ~col_next;
+    }
+    else {
+        uint col_here = chunk_columns[tid * 32u + slice_idx];
+        uint col_prev = (slice_idx > 0u) ? chunk_columns[tid * 32u + (slice_idx - 1u)] : 0u;
+        visible_bits = col_here & ~col_prev;
     }
 
+    s_plane[tid] = visible_bits;
     barrier();
 
-    if (tid < 32) {
-        uint col = tid;
-        uint bits = s_plane[col];
-        uint y = 0;
-        uint stripe_idx = 0;
+    // PHASE 2: Greedy mesh
+    uint row = tid;
+    uint bits = s_plane[row];
 
-        for (uint i = 0; i < 16; i++) {
-            s_stripe_packed[col][i] = 0;
+    while (bits != 0u) {
+        int first_one = findLSB(bits);
+        if (first_one < 0) break;
+
+        uint y = uint(first_one);
+        uint h = trailingOnes(bits >> y);
+        if (h == 0u) break;
+
+        uint h_mask = (h >= 32u) ? 0xFFFFFFFFu : ((1u << h) - 1u);
+        uint mask = h_mask << y;
+
+        bool is_left_edge = (row == 0u);
+        if (!is_left_edge) {
+            uint left_stripe = (s_plane[row - 1u] >> y) & h_mask;
+            is_left_edge = (left_stripe != h_mask);
         }
 
-        while (y < 32 && stripe_idx < 16) {
-            if (bits == 0) break;
+        if (is_left_edge) {
+            uint w = 1u;
+            while (row + w < 32u) {
+                uint right_stripe = (s_plane[row + w] >> y) & h_mask;
+                if (right_stripe != h_mask) break;
+                w++;
+            }
 
-            uint shifted = bits >> y;
-            if (shifted == 0) break;
+            uint qx, qy, qz, qw, qh;
 
-            while (y < 32 && ((bits >> y) & 1u) == 0u) y++;
-            if (y >= 32) break;
+            if (face == 0u || face == 1u) {
+                qx = slice_idx; qy = y; qz = row;
+                qw = w; qh = h;
+            }
+            else if (face == 2u || face == 3u) {
+                qx = row; qy = slice_idx; qz = y;
+                qw = w; qh = h;
+            }
+            else {
+                qx = row; qy = y; qz = slice_idx;
+                qw = w; qh = h;
+            }
 
-            uint start_y = y;
-
-            while (y < 32 && ((bits >> y) & 1u) == 1u) y++;
-
-            uint h = y - start_y;
-
-            s_stripe_packed[col][stripe_idx] = (start_y << 8) | h;
-            stripe_idx++;
-        }
-        s_stripe_count[col] = stripe_idx;
-    }
-
-    barrier();
-
-    uint local_area = 0;
-
-    for (uint iter = 0; iter < 2; iter++) {
-        uint task_id = tid + iter * 256;
-        uint col = task_id >> 4;
-        uint stripe_idx = task_id & 15;
-
-        if (col >= 32) continue;
-
-        uint count = s_stripe_count[col];
-        if (stripe_idx >= count) continue;
-
-        uint packed = s_stripe_packed[col][stripe_idx];
-        uint sy = packed >> 8;
-        uint sh = packed & 0xFF;
-
-        if (sh == 0 || sh > 32 || sy >= 32) continue;
-
-        bool is_left_edge = true;
-
-        if (col > 0) {
-            uint left_count = s_stripe_count[col - 1];
-
-            for (uint i = 0; i < left_count; i++) {
-                uint left_packed = s_stripe_packed[col - 1][i];
-                uint left_sy = left_packed >> 8;
-                uint left_sh = left_packed & 0xFF;
-
-                if (left_sy == sy && left_sh == sh) {
-                    is_left_edge = false;
-                    break;
-                }
+            uint quad_idx = atomicAdd(counts[face], 1u);
+            if (quad_idx < MAX_QUADS_PER_FACE) {
+                // ═══════════════════════════════════════════════════════════
+                // ИЗМЕНЕНИЕ: вызов packQuad без face
+                // ═══════════════════════════════════════════════════════════
+                quads[quads_base + quad_idx] = packQuad(qx, qy, qz, qw, qh);
             }
         }
 
-        if (!is_left_edge) continue;
-
-        uint w = 1;
-
-        while (col + w < 32) {
-            uint right_count = s_stripe_count[col + w];
-            bool found = false;
-
-            for (uint i = 0; i < right_count; i++) {
-                uint right_packed = s_stripe_packed[col + w][i];
-                uint right_sy = right_packed >> 8;
-                uint right_sh = right_packed & 0xFF;
-
-                if (right_sy == sy && right_sh == sh) {
-                    found = true;
-                    break;
-                }
-            }
-
-            if (!found) break;
-            w++;
-        }
-
-        uint idx = atomicAdd(rect_counts[plane_idx], 1);
-        if (idx < 512) {
-            rects[plane_idx * 512 + idx] = uvec4(col, sy, w, sh);
-        }
-
-        local_area += w * sh;
-    }
-
-    s_area_partial[tid] = local_area;
-
-    barrier();
-
-    for (uint stride = 128; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            s_area_partial[tid] += s_area_partial[tid + stride];
-        }
-        barrier();
-    }
-
-    if (tid == 0) {
-        area_sums[plane_idx] = s_area_partial[0];
+        bits &= ~mask;
     }
 }
 "
-        }
+                    }
 }
 
 #[derive(Debug, Clone, Default)]

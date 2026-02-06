@@ -27,10 +27,24 @@ use winit::{
     window::{Window, WindowId},
 };
 
-use crate::chunk::ChunkBinary;
-use crate::chunk_renderer::ChunkRenderer;
-use crate::gpu_batch_mesher::{GpuBatchMesher, GpuWorldBuffers};
-use crate::shaders::vs;
+use crate::{
+    animations::{WorldAnimation, terrain_morph_animation::TerrainMorphAnimation},
+    shaders::vs,
+};
+use crate::{
+    animations::{explosion_animation::ExplosionAnimation, wave_animation::WaveAnimation},
+    chunk::ChunkBinary,
+};
+use crate::{
+    animations::{
+        game_of_life_animation::GameOfLife3DAnimation, matrix_rain_animation::MatrixRainAnimation,
+    },
+    chunk_renderer::ChunkRenderer,
+};
+use crate::{
+    animations::{pulsar_animation::PulsarAnimation, torus_animation::TorusAnimation},
+    gpu_batch_mesher::{GpuBatchMesher, GpuWorldBuffers},
+};
 use crate::{camera::Camera, simplex_noise::SimplexNoise};
 
 struct VulkanContext {
@@ -72,6 +86,9 @@ pub struct App {
     previous_frame_end: Option<Box<dyn GpuFuture>>,
     initialized: bool,
     render_distance: usize,
+    animation: Option<Box<dyn WorldAnimation>>,
+    animation_time: f32,
+    auto_camera: bool,
 }
 
 impl App {
@@ -92,6 +109,9 @@ impl App {
             previous_frame_end: None,
             initialized: false,
             render_distance,
+            animation: None,
+            animation_time: 0.0,
+            auto_camera: false,
         }
     }
 
@@ -380,6 +400,42 @@ impl App {
                     self.render_distance * self.render_distance
                 );
             }
+            KeyCode::Digit1 if pressed => {
+                self.animation = Some(Box::new(WaveAnimation::new()));
+                println!("🎬 Animation: Sine Wave");
+            }
+            KeyCode::Digit2 if pressed => {
+                self.animation = Some(Box::new(ExplosionAnimation::new(
+                    self.chunks.as_ref().unwrap(),
+                )));
+                println!("🎬 Animation: Explosion");
+            }
+            KeyCode::Digit3 if pressed => {
+                self.animation = Some(Box::new(MatrixRainAnimation::new(self.render_distance)));
+                println!("🎬 Animation: Matrix Rain");
+            }
+            KeyCode::Digit4 if pressed => {
+                self.animation = Some(Box::new(PulsarAnimation::new()));
+                println!("🎬 Animation: Pulsar");
+            }
+            KeyCode::Digit5 if pressed => {
+                self.animation = Some(Box::new(TerrainMorphAnimation::new()));
+                println!("🎬 Animation: Terrain Morph");
+            }
+            KeyCode::Digit6 if pressed => {
+                self.animation = Some(Box::new(GameOfLife3DAnimation::new(
+                    self.chunks.as_ref().unwrap(),
+                )));
+                println!("🎬 Animation: 3D Game of Life");
+            }
+            KeyCode::Digit7 if pressed => {
+                self.animation = Some(Box::new(TorusAnimation::new()));
+                println!("🎬 Animation: Spinning Torus");
+            }
+            KeyCode::Digit0 if pressed => {
+                self.animation = None;
+                println!("🎬 Animation: OFF");
+            }
 
             _ => {}
         }
@@ -619,6 +675,34 @@ impl ApplicationHandler for App {
                 self.last_frame_time = now;
 
                 self.camera.update(delta_time);
+
+                // ═══════════════════════════════════════════════════
+                // Анимация — разделяем borrow через флаги
+                // ═══════════════════════════════════════════════════
+                let mut needs_remesh = false;
+                let mut new_camera_pos = None;
+
+                if let (Some(anim), Some(chunks)) = (&mut self.animation, &mut self.chunks) {
+                    self.animation_time += delta_time;
+                    let anim_time = self.animation_time;
+
+                    if anim.update(chunks, anim_time, delta_time) {
+                        needs_remesh = true;
+                    }
+
+                    if self.auto_camera {
+                        new_camera_pos = anim.camera_position(anim_time);
+                    }
+                }
+
+                if needs_remesh {
+                    self.remesh_chunks();
+                }
+
+                if let Some(pos) = new_camera_pos {
+                    self.camera.position = pos;
+                }
+
                 self.render();
             }
 

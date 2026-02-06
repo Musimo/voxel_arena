@@ -1,5 +1,6 @@
 // main.rs
 
+mod animations;
 mod app;
 mod camera;
 mod chunk;

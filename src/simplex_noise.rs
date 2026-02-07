@@ -5,7 +5,6 @@ struct Gradient {
 
 pub struct SimplexNoise {
     grad3: Vec<Gradient>,
-    p: Vec<i16>,
     perm: Vec<i16>,
     perm_mod12: Vec<i16>,
     f2: f32,
@@ -55,7 +54,6 @@ impl SimplexNoise {
 
         SimplexNoise {
             grad3,
-            p,
             perm,
             perm_mod12,
             f2: 0.5 * (3.0_f32.sqrt() - 1.0),
@@ -156,10 +154,6 @@ impl SimplexNoise {
 
     fn fast_floor(x: f32) -> i32 {
         let xi = x as i32;
-        if x < xi as f32 {
-            xi - 1
-        } else {
-            xi
-        }
+        if x < xi as f32 { xi - 1 } else { xi }
     }
 }

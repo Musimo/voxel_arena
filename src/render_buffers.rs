@@ -6,7 +6,7 @@ use vulkano::{
     memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator},
 };
 
-use crate::vertex::{QUAD_INDICES, QUAD_VERTICES, QuadVertex};
+use crate::types::{QUAD_INDICES, QUAD_VERTICES, QuadVertex};
 
 /// Статические буферы (создаются один раз)
 pub struct StaticBuffers {

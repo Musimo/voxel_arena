@@ -1,10 +1,7 @@
 // gpu_batch_mesher.rs — Исправленная версия
 
 use rayon::{
-    iter::{
-        IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
-        IntoParallelRefMutIterator, ParallelIterator,
-    },
+    iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator},
     slice::ParallelSliceMut,
 };
 use std::sync::Arc;
@@ -27,9 +24,10 @@ use vulkano::{
     sync::{self, GpuFuture},
 };
 
-use crate::chunk::ChunkBinary;
-use crate::draw_commands::ChunkGpuData;
-use crate::quad_data::QuadData;
+use crate::{
+    chunk::ChunkBinary,
+    types::{ChunkGpuData, QuadData},
+};
 
 /// Буферы для рендеринга — готовы к 1 draw call
 pub struct GpuWorldBuffers {
@@ -41,8 +39,8 @@ pub struct GpuWorldBuffers {
 
 mod batch_mesh_shader {
     vulkano_shaders::shader! {
-            ty: "compute",
-            src: r"
+                                ty: "compute",
+                                src: r"
 #version 450
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -248,7 +246,7 @@ void main() {
     }
 }
 "
-        }
+                            }
 }
 
 pub struct GpuBatchMesher {

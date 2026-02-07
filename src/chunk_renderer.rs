@@ -33,11 +33,13 @@ use vulkano::{
     sync::GpuFuture,
 };
 
-use crate::gpu_batch_mesher::GpuWorldBuffers;
-use crate::quad_data::QuadData;
+use crate::{
+    gpu_batch_mesher::GpuWorldBuffers,
+    types::{QuadData, QuadVertex},
+};
+
 use crate::render_buffers::StaticBuffers;
 use crate::shaders::{fs, vs};
-use crate::vertex::QuadVertex;
 
 pub struct ChunkRenderer {
     queue: Arc<Queue>,

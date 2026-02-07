@@ -1,7 +1,7 @@
 pub mod vs {
     vulkano_shaders::shader! {
-                ty: "vertex",
-                src: r"
+                                    ty: "vertex",
+                                    src: r"
 #version 450
 
 layout(location = 0) in vec3 position;
@@ -116,13 +116,13 @@ void main() {
     frag_pos = world_pos;
 }
 "
-            }
+                                }
 }
 
 pub mod fs {
     vulkano_shaders::shader! {
-                ty: "fragment",
-                src: r"
+                                    ty: "fragment",
+                                    src: r"
 #version 450
 
 layout(location = 0) in vec3 in_color;
@@ -140,5 +140,5 @@ void main() {
     f_color = vec4(color, 1.0);
 }
 "
-            }
+                                }
 }

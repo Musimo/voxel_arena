@@ -5,13 +5,11 @@ mod app;
 mod camera;
 mod chunk;
 mod chunk_renderer;
-mod draw_commands;
 mod gpu_batch_mesher;
-mod quad_data;
 mod render_buffers;
 mod shaders;
 mod simplex_noise;
-mod vertex;
+mod types;
 
 use crate::app::App;
 use winit::event_loop::{ControlFlow, EventLoop};
@@ -22,7 +20,7 @@ fn main() {
     let render_distance = if args.len() > 1 {
         args[1].parse().unwrap_or(8)
     } else {
-        8
+        100
     };
 
     println!();

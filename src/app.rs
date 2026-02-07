@@ -1,5 +1,4 @@
-// app.rs — Основное приложение с 1 draw call
-
+// app.rs
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -27,29 +26,18 @@ use winit::{
     window::{Window, WindowId},
 };
 
-use crate::{
-    animations::{WorldAnimation, terrain_morph_animation::TerrainMorphAnimation},
-    shaders::vs,
-};
-use crate::{
-    animations::{explosion_animation::ExplosionAnimation, wave_animation::WaveAnimation},
-    chunk::ChunkBinary,
-};
-use crate::{
-    animations::{
-        game_of_life_animation::GameOfLife3DAnimation, matrix_rain_animation::MatrixRainAnimation,
-    },
-    chunk_renderer::ChunkRenderer,
-};
-use crate::{
-    animations::{pulsar_animation::PulsarAnimation, torus_animation::TorusAnimation},
-    gpu_batch_mesher::{GpuBatchMesher, GpuWorldBuffers},
-};
-use crate::{camera::Camera, simplex_noise::SimplexNoise};
+use crate::animations::WorldAnimation;
+use crate::animations::matrix_rain_animation::MatrixRainAnimation;
+use crate::animations::pulsar_animation::PulsarAnimation;
+use crate::animations::wave_animation::WaveAnimation;
+use crate::camera::Camera;
+use crate::chunk::ChunkBinary;
+use crate::chunk_renderer::ChunkRenderer;
+use crate::gpu_batch_mesher::{GpuBatchMesher, GpuWorldBuffers};
+use crate::shaders::vs;
+use crate::simplex_noise::SimplexNoise;
 
 struct VulkanContext {
-    #[allow(dead_code)]
-    instance: Arc<Instance>,
     device: Arc<Device>,
     queue: Arc<Queue>,
     memory_allocator: Arc<StandardMemoryAllocator>,
@@ -64,24 +52,18 @@ pub struct App {
     vulkan: Option<VulkanContext>,
     window: Option<Arc<Window>>,
 
-    // Данные мира
     chunks: Option<Vec<Vec<ChunkBinary>>>,
     world_buffers: Option<GpuWorldBuffers>,
-
-    // GPU batch mesher
     batch_mesher: Option<GpuBatchMesher>,
 
-    // Camera & Input
     camera: Camera,
     cursor_captured: bool,
 
-    // Timing
     last_frame_time: Instant,
     frame_count: u32,
     fps_timer: Instant,
     current_fps: u32,
 
-    // State
     recreate_swapchain: bool,
     previous_frame_end: Option<Box<dyn GpuFuture>>,
     initialized: bool,
@@ -243,7 +225,6 @@ impl App {
 
         let renderer = ChunkRenderer::new(queue.clone(), memory_allocator.clone(), image_format);
 
-        // GPU Batch Mesher
         self.batch_mesher = Some(GpuBatchMesher::new(
             device.clone(),
             queue.clone(),
@@ -252,7 +233,6 @@ impl App {
         ));
 
         self.vulkan = Some(VulkanContext {
-            instance,
             device,
             queue,
             memory_allocator,
@@ -275,15 +255,13 @@ impl App {
             chunks_per_axis * chunks_per_axis
         );
 
-        // Создаём генератор шума с сидом мира
-        let simplex_noise = SimplexNoise::new(0 as i32);
+        let simplex_noise = SimplexNoise::new(0);
 
-        // Параметры генерации
-        let octaves = 4; // Количество октав (детализация)
-        let persistence = 0.5f32; // Затухание амплитуды
-        let frequency = 0.01f32; // Базовая частота (меньше = более плавный рельеф)
-        let min_height = 10; // Минимальная высота террейна
-        let max_height = 28; // Максимальная высота (оставляем запас до 31)
+        let octaves = 4;
+        let persistence = 0.5f32;
+        let frequency = 0.01f32;
+        let min_height = 10;
+        let max_height = 28;
 
         let mut chunks = Vec::with_capacity(chunks_per_axis);
 
@@ -297,7 +275,6 @@ impl App {
                         let world_x = (cx * 32 + x) as i32;
                         let world_z = (cz * 32 + z) as i32;
 
-                        // Генерируем высоту через Simplex Noise
                         let height = simplex_noise.generate_point_2d(
                             world_x,
                             world_z,
@@ -308,7 +285,6 @@ impl App {
                             max_height,
                         );
 
-                        // Ограничиваем высоту в пределах чанка (0-31)
                         let clamped_height = (height as usize).clamp(0, 31);
                         chunk.set_column_height(x, z, clamped_height);
                     }
@@ -405,32 +381,12 @@ impl App {
                 println!("🎬 Animation: Sine Wave");
             }
             KeyCode::Digit2 if pressed => {
-                self.animation = Some(Box::new(ExplosionAnimation::new(
-                    self.chunks.as_ref().unwrap(),
-                )));
-                println!("🎬 Animation: Explosion");
-            }
-            KeyCode::Digit3 if pressed => {
                 self.animation = Some(Box::new(MatrixRainAnimation::new(self.render_distance)));
                 println!("🎬 Animation: Matrix Rain");
             }
-            KeyCode::Digit4 if pressed => {
+            KeyCode::Digit3 if pressed => {
                 self.animation = Some(Box::new(PulsarAnimation::new()));
                 println!("🎬 Animation: Pulsar");
-            }
-            KeyCode::Digit5 if pressed => {
-                self.animation = Some(Box::new(TerrainMorphAnimation::new()));
-                println!("🎬 Animation: Terrain Morph");
-            }
-            KeyCode::Digit6 if pressed => {
-                self.animation = Some(Box::new(GameOfLife3DAnimation::new(
-                    self.chunks.as_ref().unwrap(),
-                )));
-                println!("🎬 Animation: 3D Game of Life");
-            }
-            KeyCode::Digit7 if pressed => {
-                self.animation = Some(Box::new(TorusAnimation::new()));
-                println!("🎬 Animation: Spinning Torus");
             }
             KeyCode::Digit0 if pressed => {
                 self.animation = None;
@@ -676,9 +632,6 @@ impl ApplicationHandler for App {
 
                 self.camera.update(delta_time);
 
-                // ═══════════════════════════════════════════════════
-                // Анимация — разделяем borrow через флаги
-                // ═══════════════════════════════════════════════════
                 let mut needs_remesh = false;
                 let mut new_camera_pos = None;
 
@@ -732,6 +685,6 @@ impl ApplicationHandler for App {
 
 impl Default for App {
     fn default() -> Self {
-        Self::new(8)
+        Self::new(100)
     }
 }

@@ -75,3 +75,41 @@ impl ChunkGpuData {
         Self { position, lod }
     }
 }
+
+/// Описание 3D-мира чанков
+#[derive(Clone, Debug)]
+pub struct WorldDimensions {
+    pub size_x: usize,
+    pub size_y: usize,
+    pub size_z: usize,
+}
+
+impl WorldDimensions {
+    pub fn new(size_x: usize, size_y: usize, size_z: usize) -> Self {
+        Self {
+            size_x,
+            size_y,
+            size_z,
+        }
+    }
+
+    pub fn total_chunks(&self) -> usize {
+        self.size_x * self.size_y * self.size_z
+    }
+
+    /// Линейный индекс из 3D координат (X-major: x * size_y * size_z + y * size_z + z)
+    #[inline]
+    pub fn linear_index(&self, cx: usize, cy: usize, cz: usize) -> usize {
+        cx * self.size_y * self.size_z + cy * self.size_z + cz
+    }
+
+    /// 3D координаты из линейного индекса
+    #[inline]
+    pub fn coords_from_index(&self, idx: usize) -> (usize, usize, usize) {
+        let cx = idx / (self.size_y * self.size_z);
+        let rem = idx % (self.size_y * self.size_z);
+        let cy = rem / self.size_z;
+        let cz = rem % self.size_z;
+        (cx, cy, cz)
+    }
+}

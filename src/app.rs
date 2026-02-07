@@ -36,6 +36,7 @@ use crate::chunk_renderer::ChunkRenderer;
 use crate::gpu_batch_mesher::{GpuBatchMesher, GpuWorldBuffers};
 use crate::shaders::vs;
 use crate::simplex_noise::SimplexNoise;
+use crate::types::WorldDimensions;
 
 struct VulkanContext {
     device: Arc<Device>,
@@ -52,7 +53,8 @@ pub struct App {
     vulkan: Option<VulkanContext>,
     window: Option<Arc<Window>>,
 
-    chunks: Option<Vec<Vec<ChunkBinary>>>,
+    chunks: Option<Vec<Vec<Vec<ChunkBinary>>>>,
+    world_dims: Option<WorldDimensions>,
     world_buffers: Option<GpuWorldBuffers>,
     batch_mesher: Option<GpuBatchMesher>,
 
@@ -67,18 +69,20 @@ pub struct App {
     recreate_swapchain: bool,
     previous_frame_end: Option<Box<dyn GpuFuture>>,
     initialized: bool,
-    render_distance: usize,
+    render_distance_xz: usize,
+    render_distance_y: usize,
     animation: Option<Box<dyn WorldAnimation>>,
     animation_time: f32,
     auto_camera: bool,
 }
 
 impl App {
-    pub fn new(render_distance: usize) -> Self {
+    pub fn new(render_distance_xz: usize) -> Self {
         App {
             vulkan: None,
             window: None,
             chunks: None,
+            world_dims: None,
             world_buffers: None,
             batch_mesher: None,
             camera: Camera::new(Vec3::new(32.0, 50.0, 32.0), 1.0),
@@ -90,7 +94,8 @@ impl App {
             recreate_swapchain: false,
             previous_frame_end: None,
             initialized: false,
-            render_distance,
+            render_distance_xz,
+            render_distance_y: 1,
             animation: None,
             animation_time: 0.0,
             auto_camera: false,
@@ -225,11 +230,12 @@ impl App {
 
         let renderer = ChunkRenderer::new(queue.clone(), memory_allocator.clone(), image_format);
 
+        let max_chunks = self.render_distance_xz * self.render_distance_xz * self.render_distance_y;
         self.batch_mesher = Some(GpuBatchMesher::new(
             device.clone(),
             queue.clone(),
             memory_allocator.clone(),
-            100_000,
+            max_chunks.max(100_000),
         ));
 
         self.vulkan = Some(VulkanContext {
@@ -247,12 +253,12 @@ impl App {
     }
 
     fn generate_terrain(&mut self) {
-        let chunks_per_axis = self.render_distance;
+        let chunks_xz = self.render_distance_xz;
+        let chunks_y = self.render_distance_y;
+        let total = chunks_xz * chunks_xz * chunks_y;
         println!(
-            "🌍 Generating terrain ({}x{} = {} chunks)...",
-            chunks_per_axis,
-            chunks_per_axis,
-            chunks_per_axis * chunks_per_axis
+            "🌍 Generating terrain ({}x{}x{} = {} chunks)...",
+            chunks_xz, chunks_y, chunks_xz, total
         );
 
         let simplex_noise = SimplexNoise::new(0);
@@ -261,41 +267,58 @@ impl App {
         let persistence = 0.5f32;
         let frequency = 0.01f32;
         let min_height = 10;
-        let max_height = 28;
+        // Max world height spans across all Y chunks
+        let max_world_height = (chunks_y * 32).min(28);
 
-        let mut chunks = Vec::with_capacity(chunks_per_axis);
+        let dims = WorldDimensions::new(chunks_xz, chunks_y, chunks_xz);
 
-        for cx in 0..chunks_per_axis {
-            let mut row = Vec::with_capacity(chunks_per_axis);
-            for cz in 0..chunks_per_axis {
-                let mut chunk = ChunkBinary::new();
+        let mut chunks = Vec::with_capacity(chunks_xz);
 
-                for x in 0..32 {
-                    for z in 0..32 {
-                        let world_x = (cx * 32 + x) as i32;
-                        let world_z = (cz * 32 + z) as i32;
+        for cx in 0..chunks_xz {
+            let mut y_slices = Vec::with_capacity(chunks_y);
+            for cy in 0..chunks_y {
+                let mut row = Vec::with_capacity(chunks_xz);
+                for cz in 0..chunks_xz {
+                    let mut chunk = ChunkBinary::new();
 
-                        let height = simplex_noise.generate_point_2d(
-                            world_x,
-                            world_z,
-                            octaves,
-                            persistence,
-                            frequency,
-                            min_height,
-                            max_height,
-                        );
+                    for x in 0..32 {
+                        for z in 0..32 {
+                            let world_x = (cx * 32 + x) as i32;
+                            let world_z = (cz * 32 + z) as i32;
 
-                        let clamped_height = (height as usize).clamp(0, 31);
-                        chunk.set_column_height(x, z, clamped_height);
+                            let world_height = simplex_noise.generate_point_2d(
+                                world_x,
+                                world_z,
+                                octaves,
+                                persistence,
+                                frequency,
+                                min_height as i32,
+                                max_world_height as i32,
+                            );
+
+                            // Convert world height to local chunk height
+                            let chunk_y_start = (cy * 32) as i32;
+                            let local_h = world_height - chunk_y_start;
+
+                            let height = if local_h <= 0 {
+                                0
+                            } else {
+                                (local_h as usize).clamp(0, 32)
+                            };
+
+                            chunk.set_column_height(x, z, height);
+                        }
                     }
-                }
 
-                row.push(chunk);
+                    row.push(chunk);
+                }
+                y_slices.push(row);
             }
-            chunks.push(row);
+            chunks.push(y_slices);
         }
 
         self.chunks = Some(chunks);
+        self.world_dims = Some(dims);
         println!(
             "   ✓ Terrain data generated with Simplex Noise (seed: {})",
             0
@@ -305,12 +328,13 @@ impl App {
     fn remesh_chunks(&mut self) {
         let mesher = self.batch_mesher.as_ref().unwrap();
         let chunks = self.chunks.as_ref().unwrap();
+        let dims = self.world_dims.as_ref().unwrap();
 
-        let chunk_count = chunks.len() * chunks[0].len();
+        let chunk_count = dims.total_chunks();
         println!("🔧 Remeshing {} chunks...", chunk_count);
         let start = Instant::now();
 
-        let buffers = mesher.mesh_grid(chunks);
+        let buffers = mesher.mesh_grid_3d(chunks, dims);
 
         println!("   ✓ Meshed in {:?}", start.elapsed());
         println!("   Total quads: {}", buffers.total_quads);
@@ -361,31 +385,56 @@ impl App {
             }
 
             KeyCode::Equal if pressed => {
-                self.render_distance += 2;
+                self.render_distance_xz += 2;
+                let total =
+                    self.render_distance_xz * self.render_distance_xz * self.render_distance_y;
                 println!(
-                    "📦 Render distance: {} ({} chunks) - press G to apply",
-                    self.render_distance,
-                    self.render_distance * self.render_distance
+                    "📦 Render distance: {}x{}x{} ({} chunks) - press G to apply",
+                    self.render_distance_xz, self.render_distance_y, self.render_distance_xz, total
                 );
             }
             KeyCode::Minus if pressed => {
-                self.render_distance = self.render_distance.saturating_sub(2).max(1);
+                self.render_distance_xz = self.render_distance_xz.saturating_sub(2).max(1);
+                let total =
+                    self.render_distance_xz * self.render_distance_xz * self.render_distance_y;
                 println!(
-                    "📦 Render distance: {} ({} chunks) - press G to apply",
-                    self.render_distance,
-                    self.render_distance * self.render_distance
+                    "📦 Render distance: {}x{}x{} ({} chunks) - press G to apply",
+                    self.render_distance_xz, self.render_distance_y, self.render_distance_xz, total
                 );
             }
+
+            KeyCode::BracketRight if pressed => {
+                self.render_distance_y += 1;
+                let total =
+                    self.render_distance_xz * self.render_distance_xz * self.render_distance_y;
+                println!(
+                    "📦 World height: {} Y-chunks ({} total) - press G to apply",
+                    self.render_distance_y, total
+                );
+            }
+            KeyCode::BracketLeft if pressed => {
+                self.render_distance_y = self.render_distance_y.saturating_sub(1).max(1);
+                let total =
+                    self.render_distance_xz * self.render_distance_xz * self.render_distance_y;
+                println!(
+                    "📦 World height: {} Y-chunks ({} total) - press G to apply",
+                    self.render_distance_y, total
+                );
+            }
+
             KeyCode::Digit1 if pressed => {
                 self.animation = Some(Box::new(WaveAnimation::new()));
+                self.animation_time = 0.0;
                 println!("🎬 Animation: Sine Wave");
             }
             KeyCode::Digit2 if pressed => {
-                self.animation = Some(Box::new(MatrixRainAnimation::new(self.render_distance)));
+                self.animation = Some(Box::new(MatrixRainAnimation::new(self.render_distance_xz)));
+                self.animation_time = 0.0;
                 println!("🎬 Animation: Matrix Rain");
             }
             KeyCode::Digit3 if pressed => {
                 self.animation = Some(Box::new(PulsarAnimation::new()));
+                self.animation_time = 0.0;
                 println!("🎬 Animation: Pulsar");
             }
             KeyCode::Digit0 if pressed => {
@@ -548,6 +597,18 @@ impl App {
             self.frame_count = 0;
             self.fps_timer = Instant::now();
 
+            let dims_str = if let Some(dims) = &self.world_dims {
+                format!(
+                    "{}x{}x{} = {}",
+                    dims.size_x,
+                    dims.size_y,
+                    dims.size_z,
+                    dims.total_chunks()
+                )
+            } else {
+                "N/A".to_string()
+            };
+
             if let Some(window) = &self.window {
                 window.set_title(&format!(
                     "Chunk Renderer | FPS: {} | Pos: ({:.1}, {:.1}, {:.1}) | Chunks: {}",
@@ -555,7 +616,7 @@ impl App {
                     self.camera.position.x,
                     self.camera.position.y,
                     self.camera.position.z,
-                    self.render_distance * self.render_distance
+                    dims_str
                 ));
             }
         }
@@ -589,7 +650,9 @@ impl ApplicationHandler for App {
         println!("     Escape     - Release cursor");
         println!("     R          - Remesh only (fast)");
         println!("     G          - Regenerate world (terrain + mesh)");
-        println!("     +/-        - Change render distance");
+        println!("     +/-        - Change XZ render distance");
+        println!("     ]/[        - Change Y render distance (height)");
+        println!("     1/2/3/0    - Animations (wave/matrix/pulsar/off)");
         println!("═══════════════════════════════════════════════════════════════");
     }
 
@@ -635,11 +698,13 @@ impl ApplicationHandler for App {
                 let mut needs_remesh = false;
                 let mut new_camera_pos = None;
 
-                if let (Some(anim), Some(chunks)) = (&mut self.animation, &mut self.chunks) {
+                if let (Some(anim), Some(chunks), Some(dims)) =
+                    (&mut self.animation, &mut self.chunks, &self.world_dims)
+                {
                     self.animation_time += delta_time;
                     let anim_time = self.animation_time;
 
-                    if anim.update(chunks, anim_time, delta_time) {
+                    if anim.update(chunks, dims, anim_time, delta_time) {
                         needs_remesh = true;
                     }
 

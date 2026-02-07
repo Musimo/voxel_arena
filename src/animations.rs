@@ -1,4 +1,7 @@
+// animations.rs
+
 use crate::chunk::ChunkBinary;
+use crate::types::WorldDimensions;
 
 pub mod matrix_rain_animation;
 pub mod pulsar_animation;
@@ -10,7 +13,13 @@ pub trait WorldAnimation: Send {
     fn name(&self) -> &str;
 
     /// Вызывается каждый кадр. Возвращает true если мир изменился
-    fn update(&mut self, chunks: &mut [Vec<ChunkBinary>], time: f32, delta: f32) -> bool;
+    fn update(
+        &mut self,
+        chunks: &mut Vec<Vec<Vec<ChunkBinary>>>,
+        dims: &WorldDimensions,
+        time: f32,
+        delta: f32,
+    ) -> bool;
 
     /// Рекомендуемый render distance
     fn recommended_rd(&self) -> usize {

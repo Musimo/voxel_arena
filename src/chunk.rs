@@ -55,4 +55,44 @@ impl ChunkBinary {
         };
         self.cubes[Self::column_index(x, z)] = mask;
     }
+
+    /// Получить один блок
+    #[inline]
+    pub fn get_block(&self, x: usize, y: usize, z: usize) -> bool {
+        if x >= CHUNK_SIZE || y >= CHUNK_SIZE || z >= CHUNK_SIZE {
+            return false;
+        }
+        (self.cubes[Self::column_index(x, z)] >> y) & 1 == 1
+    }
+
+    /// Установить один блок
+    #[inline]
+    pub fn set_block(&mut self, x: usize, y: usize, z: usize, value: bool) {
+        if x >= CHUNK_SIZE || y >= CHUNK_SIZE || z >= CHUNK_SIZE {
+            return;
+        }
+        let idx = Self::column_index(x, z);
+        if value {
+            self.cubes[idx] |= 1 << y;
+        } else {
+            self.cubes[idx] &= !(1 << y);
+        }
+    }
+
+    /// Полностью заполненный чанк
+    pub fn full() -> Self {
+        ChunkBinary {
+            cubes: vec![u32::MAX; CHUNK_SIZE * CHUNK_SIZE],
+        }
+    }
+
+    /// Проверить пустой ли чанк
+    pub fn is_empty(&self) -> bool {
+        self.cubes.iter().all(|&c| c == 0)
+    }
+
+    /// Проверить полный ли чанк
+    pub fn is_full(&self) -> bool {
+        self.cubes.iter().all(|&c| c == u32::MAX)
+    }
 }

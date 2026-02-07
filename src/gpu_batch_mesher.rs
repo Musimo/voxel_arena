@@ -1,4 +1,4 @@
-// gpu_batch_mesher.rs — Исправленная версия
+// gpu_batch_mesher.rs — 3D world support
 
 use rayon::{
     iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator},
@@ -26,7 +26,7 @@ use vulkano::{
 
 use crate::{
     chunk::ChunkBinary,
-    types::{ChunkGpuData, QuadData},
+    types::{ChunkGpuData, QuadData, WorldDimensions},
 };
 
 /// Буферы для рендеринга — готовы к 1 draw call
@@ -39,8 +39,8 @@ pub struct GpuWorldBuffers {
 
 mod batch_mesh_shader {
     vulkano_shaders::shader! {
-                                ty: "compute",
-                                src: r"
+                                    ty: "compute",
+                                    src: r"
 #version 450
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -97,15 +97,9 @@ uint countTrailingOnes(uint x) {
     return (pos < 0) ? 32u : uint(pos);
 }
 
-// Проверяет: начинается ли stripe на позиции y с высотой ровно h
 bool hasExactStripe(uint bits, uint y, uint h) {
-    // Бит y должен быть установлен
     if (((bits >> y) & 1u) == 0u) return false;
-
-    // Бит y-1 должен быть 0 (или y == 0) — это начало stripe
     if (y > 0u && ((bits >> (y - 1u)) & 1u) == 1u) return false;
-
-    // Высота stripe должна быть ровно h
     uint stripe_h = countTrailingOnes(bits >> y);
     return stripe_h == h;
 }
@@ -181,10 +175,6 @@ void main() {
     s_plane[tid] = visible_bits;
     barrier();
 
-    // ═══════════════════════════════════════════════════════════════
-    // Phase 2: Greedy mesh с правильной проверкой stripe
-    // ═══════════════════════════════════════════════════════════════
-
     uint bits = s_plane[tid];
     uint row = tid;
 
@@ -200,16 +190,13 @@ void main() {
             continue;
         }
 
-        // Проверяем: есть ли слева ТОЧНО такой же stripe?
         bool is_left_edge = (row == 0u);
         if (!is_left_edge) {
             uint left_bits = s_plane[row - 1u];
-            // Слева должен быть stripe начинающийся на y с высотой ровно h
             is_left_edge = !hasExactStripe(left_bits, y, h);
         }
 
         if (is_left_edge) {
-            // Расширяемся вправо пока есть ТОЧНО такой же stripe
             uint w = 1u;
             while (row + w < 32u) {
                 uint right_bits = s_plane[row + w];
@@ -217,7 +204,6 @@ void main() {
                 w++;
             }
 
-            // Координаты квада
             uint qx, qy, qz, qw, qh;
 
             if (face == 0u || face == 1u) {
@@ -240,13 +226,12 @@ void main() {
             }
         }
 
-        // Очищаем обработанные биты
         uint h_mask = (h >= 32u) ? 0xFFFFFFFFu : ((1u << h) - 1u);
         bits &= ~(h_mask << y);
     }
 }
 "
-                            }
+                                }
 }
 
 pub struct GpuBatchMesher {
@@ -260,7 +245,7 @@ pub struct GpuBatchMesher {
 
     chunks_buffer: Subbuffer<[u32]>,
     neighbors_buffer: Subbuffer<[u32]>,
-    output_quads_buffer: Subbuffer<[QuadData]>, // Теперь правильный тип!
+    output_quads_buffer: Subbuffer<[QuadData]>,
     counter_buffer: Subbuffer<[u32]>,
     chunk_positions_buffer: Subbuffer<[ChunkGpuData]>,
 
@@ -341,7 +326,6 @@ impl GpuBatchMesher {
         )
         .unwrap();
 
-        // Output buffer: теперь тип QuadData
         let output_quads_buffer: Subbuffer<[QuadData]> = Buffer::new_slice(
             memory_allocator.clone(),
             BufferCreateInfo {
@@ -503,10 +487,13 @@ impl GpuBatchMesher {
         }
     }
 
-    pub fn mesh_grid(&self, chunks: &[Vec<ChunkBinary>]) -> GpuWorldBuffers {
-        let size_x = chunks.len();
-        let size_z = if size_x > 0 { chunks[0].len() } else { 0 };
-        let chunk_count = size_x * size_z;
+    /// Mesh a 3D grid of chunks. Layout: chunks[cx][cy][cz]
+    pub fn mesh_grid_3d(
+        &self,
+        chunks: &[Vec<Vec<ChunkBinary>>],
+        dims: &WorldDimensions,
+    ) -> GpuWorldBuffers {
+        let chunk_count = dims.total_chunks();
 
         assert!(
             chunk_count <= self.max_chunks,
@@ -530,15 +517,21 @@ impl GpuBatchMesher {
                 .par_chunks_mut(1024)
                 .enumerate()
                 .for_each(|(idx, dest)| {
-                    let cx = idx / size_z;
-                    let cz = idx % size_z;
-                    dest.copy_from_slice(&chunks[cx][cz].cubes);
+                    let (cx, cy, cz) = dims.coords_from_index(idx);
+                    dest.copy_from_slice(&chunks[cx][cy][cz].cubes);
                 });
         }
         let chunks_prep_time = chunks_prep_start.elapsed();
 
         // ═══════════════════════════════════════════════════════════════
-        // 2. Neighbors — прямая параллельная запись
+        // 2. Neighbors — 6 направлений (X+, X-, Y+, Y-, Z+, Z-)
+        //    Раскладка: 6 × 32 = 192 u32 на чанк
+        //    [0..31]   = X+ neighbor: column(0, z) для z=0..31
+        //    [32..63]  = X- neighbor: column(31, z) для z=0..31
+        //    [64..95]  = Y+ neighbor: данные для верхнего чанка
+        //    [96..127] = Y- neighbor: данные для нижнего чанка
+        //    [128..159]= Z+ neighbor: column(x, 0) для x=0..31
+        //    [160..191]= Z- neighbor: column(x, 31) для x=0..31
         // ═══════════════════════════════════════════════════════════════
         let neighbors_prep_start = std::time::Instant::now();
         {
@@ -549,34 +542,64 @@ impl GpuBatchMesher {
                 .par_chunks_mut(192)
                 .enumerate()
                 .for_each(|(idx, dest)| {
-                    let cx = idx / size_z;
-                    let cz = idx % size_z;
+                    let (cx, cy, cz) = dims.coords_from_index(idx);
 
-                    // Заполняем нулями
                     dest.fill(0);
 
-                    // X+ neighbor
-                    if cx + 1 < size_x {
+                    // X+ neighbor (face 0): столбцы x=0 соседнего чанка
+                    if cx + 1 < dims.size_x {
                         for z in 0..32 {
-                            dest[z] = chunks[cx + 1][cz].get_column(0, z);
+                            dest[z] = chunks[cx + 1][cy][cz].get_column(0, z);
                         }
                     }
-                    // X- neighbor
+                    // X- neighbor (face 1): столбцы x=31 соседнего чанка
                     if cx > 0 {
                         for z in 0..32 {
-                            dest[32 + z] = chunks[cx - 1][cz].get_column(31, z);
+                            dest[32 + z] = chunks[cx - 1][cy][cz].get_column(31, z);
                         }
                     }
-                    // Z+ neighbor
-                    if cz + 1 < size_z {
+
+                    // Y+ neighbor (face 2): верхний чанк
+                    // Для Y+ нам нужен бит 0 (нижний слой) соседнего чанка по Y+
+                    // Шейдер читает: getNeighbor(neighbor_base, 64 + z) и берёт бит tid (=x)
+                    // Значит dest[64+z] должен содержать 32 бита для x=0..31:
+                    //   бит x = block(x, 0, z) соседнего чанка сверху
+                    if cy + 1 < dims.size_y {
+                        for z in 0..32 {
+                            let mut bits = 0u32;
+                            for x in 0..32 {
+                                if (chunks[cx][cy + 1][cz].get_column(x, z) & 1) != 0 {
+                                    bits |= 1 << x;
+                                }
+                            }
+                            dest[64 + z] = bits;
+                        }
+                    }
+
+                    // Y- neighbor (face 3): нижний чанк
+                    // Аналогично, но бит 31 (верхний слой) соседнего чанка снизу
+                    if cy > 0 {
+                        for z in 0..32 {
+                            let mut bits = 0u32;
+                            for x in 0..32 {
+                                if (chunks[cx][cy - 1][cz].get_column(x, z) >> 31) & 1 != 0 {
+                                    bits |= 1 << x;
+                                }
+                            }
+                            dest[96 + z] = bits;
+                        }
+                    }
+
+                    // Z+ neighbor (face 4): столбцы z=0 соседнего чанка
+                    if cz + 1 < dims.size_z {
                         for x in 0..32 {
-                            dest[128 + x] = chunks[cx][cz + 1].get_column(x, 0);
+                            dest[128 + x] = chunks[cx][cy][cz + 1].get_column(x, 0);
                         }
                     }
-                    // Z- neighbor
+                    // Z- neighbor (face 5): столбцы z=31 соседнего чанка
                     if cz > 0 {
                         for x in 0..32 {
-                            dest[160 + x] = chunks[cx][cz - 1].get_column(x, 31);
+                            dest[160 + x] = chunks[cx][cy][cz - 1].get_column(x, 31);
                         }
                     }
                 });
@@ -584,7 +607,7 @@ impl GpuBatchMesher {
         let neighbors_prep_time = neighbors_prep_start.elapsed();
 
         // ═══════════════════════════════════════════════════════════════
-        // 3. Positions — прямая параллельная запись
+        // 3. Positions — с учётом Y
         // ═══════════════════════════════════════════════════════════════
         let positions_prep_start = std::time::Instant::now();
         {
@@ -595,9 +618,11 @@ impl GpuBatchMesher {
                 .par_iter_mut()
                 .enumerate()
                 .for_each(|(idx, dest)| {
-                    let cx = idx / size_z;
-                    let cz = idx % size_z;
-                    *dest = ChunkGpuData::new([cx as f32 * 32.0, 0.0, cz as f32 * 32.0], 0.0);
+                    let (cx, cy, cz) = dims.coords_from_index(idx);
+                    *dest = ChunkGpuData::new(
+                        [cx as f32 * 32.0, cy as f32 * 32.0, cz as f32 * 32.0],
+                        0.0,
+                    );
                 });
         }
         let positions_prep_time = positions_prep_start.elapsed();
@@ -747,5 +772,18 @@ impl GpuBatchMesher {
             total_quads,
             chunk_count: chunk_count as u32,
         }
+    }
+
+    /// Backward-compatible 2D mesh (wraps mesh_grid_3d with size_y=1)
+    pub fn mesh_grid(&self, chunks_2d: &[Vec<ChunkBinary>]) -> GpuWorldBuffers {
+        let size_x = chunks_2d.len();
+        let size_z = if size_x > 0 { chunks_2d[0].len() } else { 0 };
+
+        // Convert 2D to 3D: chunks[cx][0][cz]
+        let chunks_3d: Vec<Vec<Vec<ChunkBinary>>> =
+            chunks_2d.iter().map(|row| vec![row.clone()]).collect();
+
+        let dims = WorldDimensions::new(size_x, 1, size_z);
+        self.mesh_grid_3d(&chunks_3d, &dims)
     }
 }

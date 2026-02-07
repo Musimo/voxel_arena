@@ -1,11 +1,13 @@
+// animations/matrix_rain_animation.rs
+
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 
-use crate::{animations::WorldAnimation, chunk::ChunkBinary};
+use crate::{animations::WorldAnimation, chunk::ChunkBinary, types::WorldDimensions};
 
 pub struct MatrixRainAnimation {
-    /// Для каждого столбца (world_x, world_z): текущая высота "капли"
     drops: Vec<Vec<f32>>,
     drop_speeds: Vec<Vec<f32>>,
+    world_size: usize,
 }
 
 impl MatrixRainAnimation {
@@ -18,7 +20,6 @@ impl MatrixRainAnimation {
             let mut col_drops = Vec::with_capacity(world_size);
             let mut col_speeds = Vec::with_capacity(world_size);
             for z in 0..world_size {
-                // Стартовые позиции разбросаны чтобы не все капли падали одновременно
                 let initial_y = -((x * 7 + z * 13) as f32 % 35.0);
                 let speed = 8.0 + ((x * 3 ^ z * 5) as f32 % 12.0);
                 col_drops.push(initial_y);
@@ -28,7 +29,11 @@ impl MatrixRainAnimation {
             drop_speeds.push(col_speeds);
         }
 
-        Self { drops, drop_speeds }
+        Self {
+            drops,
+            drop_speeds,
+            world_size,
+        }
     }
 }
 
@@ -37,48 +42,63 @@ impl WorldAnimation for MatrixRainAnimation {
         "🟩 Matrix Rain"
     }
 
-    fn update(&mut self, chunks: &mut [Vec<ChunkBinary>], _time: f32, delta: f32) -> bool {
-        let size_x = chunks.len();
-        let size_z = chunks[0].len();
-        let world_w = size_x * 32;
-        let world_d = size_z * 32;
+    fn update(
+        &mut self,
+        chunks: &mut Vec<Vec<Vec<ChunkBinary>>>,
+        dims: &WorldDimensions,
+        _time: f32,
+        delta: f32,
+    ) -> bool {
+        let world_w = dims.size_x * 32;
+        let world_d = dims.size_z * 32;
+        let world_h = dims.size_y * 32;
 
         // Обновляем капли
-        for x in 0..world_w {
-            for z in 0..world_d {
+        for x in 0..world_w.min(self.world_size) {
+            for z in 0..world_d.min(self.world_size) {
                 self.drops[x][z] += self.drop_speeds[x][z] * delta;
 
-                // Респавн наверху
-                if self.drops[x][z] > 40.0 {
+                if self.drops[x][z] > (world_h as f32 + 10.0) {
                     self.drops[x][z] = -((x * 7 + z * 13) as f32 % 20.0);
                     self.drop_speeds[x][z] = 8.0 + ((x ^ z) as f32 % 12.0);
                 }
             }
         }
 
-        // Записываем в чанки
-        chunks.par_iter_mut().enumerate().for_each(|(cx, row)| {
-            row.par_iter_mut().enumerate().for_each(|(cz, chunk)| {
-                for x in 0..32 {
-                    for z in 0..32 {
-                        let wx = cx * 32 + x;
-                        let wz = cz * 32 + z;
-                        let drop_y = self.drops[wx][wz];
+        let drops_ref = &self.drops;
 
-                        let mut col = 0u32;
-                        // "Хвост" капли — 4-6 блоков
-                        let tail_len = 5;
-                        for dy in 0..tail_len {
-                            let y = (drop_y as i32) - dy;
-                            if y >= 0 && y < 32 {
-                                col |= 1 << y;
+        chunks
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(cx, y_slices)| {
+                y_slices.par_iter_mut().enumerate().for_each(|(cy, z_row)| {
+                    z_row.par_iter_mut().enumerate().for_each(|(cz, chunk)| {
+                        for x in 0..32 {
+                            for z in 0..32 {
+                                let wx = cx * 32 + x;
+                                let wz = cz * 32 + z;
+                                if wx >= drops_ref.len() || wz >= drops_ref[wx].len() {
+                                    chunk.set_column_raw(x, z, 0);
+                                    continue;
+                                }
+                                let drop_y = drops_ref[wx][wz];
+
+                                let chunk_y_start = (cy * 32) as i32;
+                                let mut col = 0u32;
+                                let tail_len = 5;
+                                for dy in 0..tail_len {
+                                    let world_y = (drop_y as i32) - dy;
+                                    let local_y = world_y - chunk_y_start;
+                                    if local_y >= 0 && local_y < 32 {
+                                        col |= 1 << local_y;
+                                    }
+                                }
+                                chunk.set_column_raw(x, z, col);
                             }
                         }
-                        chunk.set_column_raw(x, z, col);
-                    }
-                }
+                    });
+                });
             });
-        });
 
         true
     }

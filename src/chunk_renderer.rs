@@ -242,17 +242,19 @@ impl ChunkRenderer {
             .bind_index_buffer(self.static_buffers.index_buffer.clone())
             .unwrap();
 
+        // ограничитель количества квадов
+        let max_quads = world_buffers.quad_buffer.len() as u32;
+        let draw_quads = world_buffers.total_quads.min(max_quads);
+
         // ═══════════════════════════════════════════════════════════
         // 1 DRAW CALL НА ВСЮ СЦЕНУ
         // ═══════════════════════════════════════════════════════════
         unsafe {
             builder
                 .draw_indexed(
-                    6,                         // index_count (2 треугольника)
-                    world_buffers.total_quads, // instance_count (все квады)
-                    0,                         // first_index
-                    0,                         // vertex_offset
-                    0,                         // first_instance
+                    6,          // index_count
+                    draw_quads, // instance_count — было world_buffers.total_quads
+                    0, 0, 0,
                 )
                 .unwrap();
         }

@@ -39,8 +39,8 @@ pub struct GpuWorldBuffers {
 
 mod batch_mesh_shader {
     vulkano_shaders::shader! {
-                                    ty: "compute",
-                                    src: r"
+                                            ty: "compute",
+                                            src: r"
 #version 450
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -231,7 +231,7 @@ void main() {
     }
 }
 "
-                                }
+                                        }
 }
 
 pub struct GpuBatchMesher {
@@ -268,7 +268,7 @@ impl GpuBatchMesher {
         memory_allocator: Arc<StandardMemoryAllocator>,
         max_chunks: usize,
     ) -> Self {
-        let max_total_quads = max_chunks * 512;
+        let max_total_quads = max_chunks * 2048;
 
         let command_buffer_allocator = Arc::new(StandardCommandBufferAllocator::new(
             device.clone(),
@@ -729,6 +729,13 @@ impl GpuBatchMesher {
             let data = self.counter_readback.read().unwrap();
             data[0]
         };
+
+        if total_quads as usize > self.max_total_quads {
+            println!(
+                "   ⚠️  OVERFLOW: {} quads generated but buffer holds only {}! Clamping.",
+                total_quads, self.max_total_quads
+            );
+        }
 
         let total_time = total_start.elapsed();
 

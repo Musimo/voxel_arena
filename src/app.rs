@@ -26,8 +26,6 @@ use winit::{
     window::{Window, WindowId},
 };
 
-use crate::animations::WorldAnimation;
-use crate::animations::matrix_rain_animation::MatrixRainAnimation;
 use crate::animations::pulsar_animation::PulsarAnimation;
 use crate::animations::wave_animation::WaveAnimation;
 use crate::camera::Camera;
@@ -37,6 +35,10 @@ use crate::gpu_batch_mesher::{GpuBatchMesher, GpuWorldBuffers};
 use crate::shaders::vs;
 use crate::simplex_noise::SimplexNoise;
 use crate::types::WorldDimensions;
+use crate::{animations::WorldAnimation, gpu_world_gen::GpuWorldGenerator};
+use crate::{
+    animations::matrix_rain_animation::MatrixRainAnimation, gpu_world_gen::WorldGenParams,
+};
 
 struct VulkanContext {
     device: Arc<Device>,
@@ -74,6 +76,9 @@ pub struct App {
     animation: Option<Box<dyn WorldAnimation>>,
     animation_time: f32,
     auto_camera: bool,
+
+    world_generator: Option<GpuWorldGenerator>,
+    gen_params: WorldGenParams,
 }
 
 impl App {
@@ -99,6 +104,8 @@ impl App {
             animation: None,
             animation_time: 0.0,
             auto_camera: false,
+            world_generator: None,
+            gen_params: WorldGenParams::default(),
         }
     }
 
@@ -238,6 +245,12 @@ impl App {
             max_chunks.max(100_000),
         ));
 
+        self.world_generator = Some(GpuWorldGenerator::new(
+            device.clone(),
+            queue.clone(),
+            memory_allocator.clone(),
+        ));
+
         self.vulkan = Some(VulkanContext {
             device,
             queue,
@@ -257,72 +270,20 @@ impl App {
         let chunks_y = self.render_distance_y;
         let total = chunks_xz * chunks_xz * chunks_y;
         println!(
-            "🌍 Generating terrain ({}x{}x{} = {} chunks)...",
+            "🌍 Generating terrain on GPU ({}x{}x{} = {} chunks)...",
             chunks_xz, chunks_y, chunks_xz, total
         );
 
-        let simplex_noise = SimplexNoise::new(0);
-
-        let octaves = 4;
-        let persistence = 0.5f32;
-        let frequency = 0.01f32;
-        let min_height = 10;
-        // Max world height spans across all Y chunks
-        let max_world_height = (chunks_y * 32).min(28);
-
         let dims = WorldDimensions::new(chunks_xz, chunks_y, chunks_xz);
 
-        let mut chunks = Vec::with_capacity(chunks_xz);
-
-        for cx in 0..chunks_xz {
-            let mut y_slices = Vec::with_capacity(chunks_y);
-            for cy in 0..chunks_y {
-                let mut row = Vec::with_capacity(chunks_xz);
-                for cz in 0..chunks_xz {
-                    let mut chunk = ChunkBinary::new();
-
-                    for x in 0..32 {
-                        for z in 0..32 {
-                            let world_x = (cx * 32 + x) as i32;
-                            let world_z = (cz * 32 + z) as i32;
-
-                            let world_height = simplex_noise.generate_point_2d(
-                                world_x,
-                                world_z,
-                                octaves,
-                                persistence,
-                                frequency,
-                                min_height as i32,
-                                max_world_height as i32,
-                            );
-
-                            // Convert world height to local chunk height
-                            let chunk_y_start = (cy * 32) as i32;
-                            let local_h = world_height - chunk_y_start;
-
-                            let height = if local_h <= 0 {
-                                0
-                            } else {
-                                (local_h as usize).clamp(0, 32)
-                            };
-
-                            chunk.set_column_height(x, z, height);
-                        }
-                    }
-
-                    row.push(chunk);
-                }
-                y_slices.push(row);
-            }
-            chunks.push(y_slices);
-        }
+        let chunks = self
+            .world_generator
+            .as_ref()
+            .unwrap()
+            .generate(&dims, &self.gen_params);
 
         self.chunks = Some(chunks);
         self.world_dims = Some(dims);
-        println!(
-            "   ✓ Terrain data generated with Simplex Noise (seed: {})",
-            0
-        );
     }
 
     fn remesh_chunks(&mut self) {
@@ -440,6 +401,43 @@ impl App {
             KeyCode::Digit0 if pressed => {
                 self.animation = None;
                 println!("🎬 Animation: OFF");
+            }
+
+            // Управление параметрами генерации
+            KeyCode::F1 if pressed => {
+                self.gen_params.seed = self.gen_params.seed.wrapping_add(1);
+                println!("🌱 Seed: {} — press G to regenerate", self.gen_params.seed);
+            }
+            KeyCode::F2 if pressed => {
+                self.gen_params.cave_threshold += 0.02;
+                self.gen_params.cave_threshold = self.gen_params.cave_threshold.min(0.8);
+                println!(
+                    "🕳️  Cave threshold: {:.2} — press G to regenerate",
+                    self.gen_params.cave_threshold
+                );
+            }
+            KeyCode::F3 if pressed => {
+                self.gen_params.cave_threshold -= 0.02;
+                self.gen_params.cave_threshold = self.gen_params.cave_threshold.max(0.0);
+                println!(
+                    "🕳️  Cave threshold: {:.2} — press G to regenerate",
+                    self.gen_params.cave_threshold
+                );
+            }
+            KeyCode::F4 if pressed => {
+                self.gen_params.surface_amplitude += 5.0;
+                println!(
+                    "⛰️  Surface amplitude: {:.0} — press G to regenerate",
+                    self.gen_params.surface_amplitude
+                );
+            }
+            KeyCode::F5 if pressed => {
+                self.gen_params.surface_amplitude =
+                    (self.gen_params.surface_amplitude - 5.0).max(5.0);
+                println!(
+                    "⛰️  Surface amplitude: {:.0} — press G to regenerate",
+                    self.gen_params.surface_amplitude
+                );
             }
 
             _ => {}
@@ -639,7 +637,6 @@ impl ApplicationHandler for App {
         self.generate_world();
         self.initialized = true;
 
-        println!();
         println!("═══════════════════════════════════════════════════════════════");
         println!("  🎮 CONTROLS:");
         println!("     WASD       - Move");
@@ -649,10 +646,13 @@ impl ApplicationHandler for App {
         println!("     Mouse      - Look around (click to capture)");
         println!("     Escape     - Release cursor");
         println!("     R          - Remesh only (fast)");
-        println!("     G          - Regenerate world (terrain + mesh)");
+        println!("     G          - Regenerate world (GPU terrain + mesh)");
         println!("     +/-        - Change XZ render distance");
         println!("     ]/[        - Change Y render distance (height)");
         println!("     1/2/3/0    - Animations (wave/matrix/pulsar/off)");
+        println!("     F1         - Next seed");
+        println!("     F2/F3      - More/fewer caves");
+        println!("     F4/F5      - Higher/lower terrain");
         println!("═══════════════════════════════════════════════════════════════");
     }
 

@@ -3,6 +3,7 @@
 use crate::chunk::ChunkBinary;
 use crate::types::WorldDimensions;
 
+pub mod city_growth_animation;
 pub mod matrix_rain_animation;
 pub mod pulsar_animation;
 pub mod wave_animation;

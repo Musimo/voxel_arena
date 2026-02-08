@@ -35,8 +35,8 @@ use crate::{
 // ═══════════════════════════════════════════════════════════════
 mod worldgen_shader {
     vulkano_shaders::shader! {
-                                    ty: "compute",
-                                    src: r"
+                                        ty: "compute",
+                                        src: r"
 #version 450
 
 layout(local_size_x = 32, local_size_y = 32, local_size_z = 1) in;
@@ -305,7 +305,7 @@ void main() {
     output_chunks[chunk_idx * 1024u + local_x + local_z * 32u] = column_bits;
 }
 "
-                                }
+                                    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -313,8 +313,8 @@ void main() {
 // ═══════════════════════════════════════════════════════════════
 mod neighbor_prep_shader {
     vulkano_shaders::shader! {
-                                    ty: "compute",
-                                    src: r"
+                                        ty: "compute",
+                                        src: r"
 #version 450
 
 // 1 workgroup = 1 чанк, 32 threads = 32 столбца одного направления
@@ -412,7 +412,7 @@ void main() {
     all_neighbors[out_offset] = result;
 }
 "
-                                }
+                                    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -420,8 +420,8 @@ void main() {
 // ═══════════════════════════════════════════════════════════════
 mod positions_shader {
     vulkano_shaders::shader! {
-                                    ty: "compute",
-                                    src: r"
+                                        ty: "compute",
+                                        src: r"
 #version 450
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -450,7 +450,7 @@ void main() {
     positions[idx] = vec4(float(cx * 32u), float(cy * 32u), float(cz * 32u), 0.0);
 }
 "
-                                }
+                                    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -458,8 +458,8 @@ void main() {
 // ═══════════════════════════════════════════════════════════════
 mod mesh_shader {
     vulkano_shaders::shader! {
-                                    ty: "compute",
-                                    src: r"
+                                        ty: "compute",
+                                        src: r"
 #version 450
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -649,7 +649,7 @@ void main() {
     }
 }
 "
-                                }
+                                    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1443,5 +1443,189 @@ impl GpuPipeline {
             total_quads: clamped,
             chunk_count: chunk_count as u32,
         }
+    }
+
+    // gpu_pipeline.rs — добавить метод
+
+    /// Mesh directly from internal chunks_buffer (no CPU involvement)
+    pub fn mesh_from_gpu_buffer(&self, dims: &WorldDimensions) -> GpuWorldBuffers {
+        let chunk_count = dims.total_chunks();
+
+        let counter_staging: Subbuffer<[u32]> = Buffer::from_iter(
+            self.memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::TRANSFER_SRC,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            [0u32],
+        )
+        .unwrap();
+
+        let neighbor_ds = DescriptorSet::new(
+            self.descriptor_set_allocator.clone(),
+            self.neighbor_pipeline.layout().set_layouts()[0].clone(),
+            [
+                WriteDescriptorSet::buffer(0, self.chunks_buffer.clone()),
+                WriteDescriptorSet::buffer(1, self.neighbors_buffer.clone()),
+            ],
+            [],
+        )
+        .unwrap();
+
+        let positions_ds = DescriptorSet::new(
+            self.descriptor_set_allocator.clone(),
+            self.positions_pipeline.layout().set_layouts()[0].clone(),
+            [WriteDescriptorSet::buffer(
+                0,
+                self.chunk_positions_buffer.clone(),
+            )],
+            [],
+        )
+        .unwrap();
+
+        let mesh_ds = DescriptorSet::new(
+            self.descriptor_set_allocator.clone(),
+            self.mesh_pipeline.layout().set_layouts()[0].clone(),
+            [
+                WriteDescriptorSet::buffer(0, self.chunks_buffer.clone()),
+                WriteDescriptorSet::buffer(1, self.output_quads_buffer.clone()),
+                WriteDescriptorSet::buffer(2, self.counter_buffer.clone()),
+                WriteDescriptorSet::buffer(3, self.neighbors_buffer.clone()),
+            ],
+            [],
+        )
+        .unwrap();
+
+        let mut builder = AutoCommandBufferBuilder::primary(
+            self.command_buffer_allocator.clone(),
+            self.queue.queue_family_index(),
+            CommandBufferUsage::OneTimeSubmit,
+        )
+        .unwrap();
+
+        builder
+            .copy_buffer(CopyBufferInfo::buffers(
+                counter_staging,
+                self.counter_buffer.clone(),
+            ))
+            .unwrap();
+
+        builder
+            .bind_pipeline_compute(self.neighbor_pipeline.clone())
+            .unwrap()
+            .bind_descriptor_sets(
+                PipelineBindPoint::Compute,
+                self.neighbor_pipeline.layout().clone(),
+                0,
+                neighbor_ds,
+            )
+            .unwrap()
+            .push_constants(
+                self.neighbor_pipeline.layout().clone(),
+                0,
+                neighbor_prep_shader::PushConstants {
+                    size_x: dims.size_x as u32,
+                    size_y: dims.size_y as u32,
+                    size_z: dims.size_z as u32,
+                },
+            )
+            .unwrap();
+
+        unsafe {
+            builder.dispatch([chunk_count as u32, 6, 1]).unwrap();
+        }
+
+        builder
+            .bind_pipeline_compute(self.positions_pipeline.clone())
+            .unwrap()
+            .bind_descriptor_sets(
+                PipelineBindPoint::Compute,
+                self.positions_pipeline.layout().clone(),
+                0,
+                positions_ds,
+            )
+            .unwrap()
+            .push_constants(
+                self.positions_pipeline.layout().clone(),
+                0,
+                positions_shader::PushConstants {
+                    size_x: dims.size_x as u32,
+                    size_y: dims.size_y as u32,
+                    size_z: dims.size_z as u32,
+                    total_chunks: chunk_count as u32,
+                },
+            )
+            .unwrap();
+
+        unsafe {
+            builder
+                .dispatch([(chunk_count as u32 + 255) / 256, 1, 1])
+                .unwrap();
+        }
+
+        builder
+            .bind_pipeline_compute(self.mesh_pipeline.clone())
+            .unwrap()
+            .bind_descriptor_sets(
+                PipelineBindPoint::Compute,
+                self.mesh_pipeline.layout().clone(),
+                0,
+                mesh_ds,
+            )
+            .unwrap()
+            .push_constants(
+                self.mesh_pipeline.layout().clone(),
+                0,
+                mesh_shader::PushConstants {
+                    chunk_count: chunk_count as u32,
+                    max_total_quads: self.max_total_quads as u32,
+                },
+            )
+            .unwrap();
+
+        unsafe {
+            builder.dispatch([chunk_count as u32 * 6, 32, 1]).unwrap();
+        }
+
+        builder
+            .copy_buffer(CopyBufferInfo::buffers(
+                self.counter_buffer.clone(),
+                self.counter_readback.clone(),
+            ))
+            .unwrap();
+
+        let cb = builder.build().unwrap();
+        let future = sync::now(self.device.clone())
+            .then_execute(self.queue.clone(), cb)
+            .unwrap()
+            .then_signal_fence_and_flush()
+            .unwrap();
+        future.wait(None).unwrap();
+
+        let total_quads = {
+            let data = self.counter_readback.read().unwrap();
+            data[0]
+        };
+        let clamped = (total_quads as usize).min(self.max_total_quads) as u32;
+
+        GpuWorldBuffers {
+            quad_buffer: self.output_quads_buffer.clone(),
+            chunk_positions_buffer: self
+                .chunk_positions_buffer
+                .clone()
+                .slice(0..chunk_count as u64),
+            total_quads: clamped,
+            chunk_count: chunk_count as u32,
+        }
+    }
+
+    /// Get reference to internal chunks buffer (for GPU animations)
+    pub fn chunks_buffer(&self) -> &Subbuffer<[u32]> {
+        &self.chunks_buffer
     }
 }

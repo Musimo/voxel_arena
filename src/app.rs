@@ -26,9 +26,11 @@ use winit::{
     window::{Window, WindowId},
 };
 
-use crate::animations::matrix_rain_animation::MatrixRainAnimation;
 use crate::animations::pulsar_animation::PulsarAnimation;
 use crate::animations::wave_animation::WaveAnimation;
+use crate::animations::{
+    city_growth_animation::CityGrowthAnimation, matrix_rain_animation::MatrixRainAnimation,
+};
 use crate::camera::Camera;
 use crate::chunk::ChunkBinary;
 use crate::chunk_renderer::ChunkRenderer;
@@ -77,6 +79,7 @@ pub struct App {
     animation_time: f32,
     auto_camera: bool,
     gen_params: WorldGenParams,
+    city_animation: Option<CityGrowthAnimation>,
 }
 
 impl App {
@@ -103,6 +106,7 @@ impl App {
             animation_time: 0.0,
             auto_camera: false,
             gen_params: WorldGenParams::default(),
+            city_animation: None,
         }
     }
 
@@ -257,6 +261,12 @@ impl App {
     }
 
     fn generate_world(&mut self) {
+        // Reset animations when regenerating
+        self.city_animation = None;
+        self.animation = None;
+        self.chunks = None;
+        self.animation_time = 0.0;
+
         let chunks_xz = self.render_distance_xz;
         let chunks_y = self.render_distance_y;
         let dims = WorldDimensions::new(chunks_xz, chunks_y, chunks_xz);
@@ -280,13 +290,6 @@ impl App {
 
         // ONE call: worldgen + neighbors + positions + meshing
         let buffers = pipeline.generate_and_mesh(&dims, &self.gen_params);
-
-        // Readback chunks to CPU only if animations need them
-        if self.animation.is_some() {
-            self.chunks = Some(pipeline.readback_chunks(&dims));
-        } else {
-            self.chunks = None;
-        }
 
         println!("   Total quads: {}", buffers.total_quads);
         self.world_buffers = Some(buffers);
@@ -422,11 +425,27 @@ impl App {
                 }
                 println!("🎬 Animation: Pulsar");
             }
+            KeyCode::Digit4 if pressed => {
+                // Disable CPU-based animations
+                self.animation = None;
+                self.chunks = None;
+
+                let vulkan = self.vulkan.as_ref().unwrap();
+                self.city_animation = Some(CityGrowthAnimation::new(
+                    vulkan.device.clone(),
+                    vulkan.queue.clone(),
+                    vulkan.memory_allocator.clone(),
+                    self.render_distance_xz,
+                ));
+                self.animation_time = 0.0;
+                println!("🎬 Animation: City Growth");
+            }
+
             KeyCode::Digit0 if pressed => {
                 self.animation = None;
-                // Free CPU chunks when animation is off
+                self.city_animation = None;
                 self.chunks = None;
-                println!("🎬 Animation: OFF (CPU chunks freed)");
+                println!("🎬 Animation: OFF");
             }
 
             KeyCode::F1 if pressed => {
@@ -719,30 +738,48 @@ impl ApplicationHandler for App {
 
                 self.camera.update(delta_time);
 
-                let mut needs_remesh = false;
-                let mut new_camera_pos = None;
-
-                if let (Some(anim), Some(chunks), Some(dims)) =
-                    (&mut self.animation, &mut self.chunks, &self.world_dims)
-                {
+                // ═══ GPU City Animation ═══
+                if let (Some(city), Some(pipeline), Some(dims)) = (
+                    &mut self.city_animation,
+                    &self.gpu_pipeline,
+                    &self.world_dims,
+                ) {
                     self.animation_time += delta_time;
-                    let anim_time = self.animation_time;
+                    let time = self.animation_time;
 
-                    if anim.update(chunks, dims, anim_time, delta_time) {
-                        needs_remesh = true;
-                    }
-
-                    if self.auto_camera {
-                        new_camera_pos = anim.camera_position(anim_time);
+                    let chunks_buf = pipeline.chunks_buffer().clone();
+                    if city.update_gpu(&chunks_buf, dims, time) {
+                        let buffers = pipeline.mesh_from_gpu_buffer(dims);
+                        self.world_buffers = Some(buffers);
                     }
                 }
+                // ═══ CPU Animations (wave/matrix/pulsar) ═══
+                else {
+                    let mut needs_remesh = false;
+                    let mut new_camera_pos = None;
 
-                if needs_remesh {
-                    self.remesh_chunks();
-                }
+                    if let (Some(anim), Some(chunks), Some(dims)) =
+                        (&mut self.animation, &mut self.chunks, &self.world_dims)
+                    {
+                        self.animation_time += delta_time;
+                        let anim_time = self.animation_time;
 
-                if let Some(pos) = new_camera_pos {
-                    self.camera.position = pos;
+                        if anim.update(chunks, dims, anim_time, delta_time) {
+                            needs_remesh = true;
+                        }
+
+                        if self.auto_camera {
+                            new_camera_pos = anim.camera_position(anim_time);
+                        }
+                    }
+
+                    if needs_remesh {
+                        self.remesh_chunks();
+                    }
+
+                    if let Some(pos) = new_camera_pos {
+                        self.camera.position = pos;
+                    }
                 }
 
                 self.render();

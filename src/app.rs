@@ -26,19 +26,17 @@ use winit::{
     window::{Window, WindowId},
 };
 
+use crate::animations::matrix_rain_animation::MatrixRainAnimation;
 use crate::animations::pulsar_animation::PulsarAnimation;
 use crate::animations::wave_animation::WaveAnimation;
 use crate::camera::Camera;
 use crate::chunk::ChunkBinary;
 use crate::chunk_renderer::ChunkRenderer;
-use crate::gpu_batch_mesher::{GpuBatchMesher, GpuWorldBuffers};
+use crate::gpu_pipeline::GpuPipeline;
+use crate::gpu_world_gen::WorldGenParams;
 use crate::shaders::vs;
-use crate::simplex_noise::SimplexNoise;
 use crate::types::WorldDimensions;
-use crate::{animations::WorldAnimation, gpu_world_gen::GpuWorldGenerator};
-use crate::{
-    animations::matrix_rain_animation::MatrixRainAnimation, gpu_world_gen::WorldGenParams,
-};
+use crate::{animations::WorldAnimation, types::GpuWorldBuffers};
 
 struct VulkanContext {
     device: Arc<Device>,
@@ -55,10 +53,12 @@ pub struct App {
     vulkan: Option<VulkanContext>,
     window: Option<Arc<Window>>,
 
+    world_buffers: Option<GpuWorldBuffers>,
+    gpu_pipeline: Option<GpuPipeline>,
+
+    // Chunks on CPU — only needed for animations
     chunks: Option<Vec<Vec<Vec<ChunkBinary>>>>,
     world_dims: Option<WorldDimensions>,
-    world_buffers: Option<GpuWorldBuffers>,
-    batch_mesher: Option<GpuBatchMesher>,
 
     camera: Camera,
     cursor_captured: bool,
@@ -76,8 +76,6 @@ pub struct App {
     animation: Option<Box<dyn WorldAnimation>>,
     animation_time: f32,
     auto_camera: bool,
-
-    world_generator: Option<GpuWorldGenerator>,
     gen_params: WorldGenParams,
 }
 
@@ -86,10 +84,10 @@ impl App {
         App {
             vulkan: None,
             window: None,
+            world_buffers: None,
+            gpu_pipeline: None,
             chunks: None,
             world_dims: None,
-            world_buffers: None,
-            batch_mesher: None,
             camera: Camera::new(Vec3::new(32.0, 50.0, 32.0), 1.0),
             cursor_captured: false,
             last_frame_time: Instant::now(),
@@ -100,11 +98,10 @@ impl App {
             previous_frame_end: None,
             initialized: false,
             render_distance_xz,
-            render_distance_y: 1,
+            render_distance_y: 2,
             animation: None,
             animation_time: 0.0,
             auto_camera: false,
-            world_generator: None,
             gen_params: WorldGenParams::default(),
         }
     }
@@ -238,17 +235,11 @@ impl App {
         let renderer = ChunkRenderer::new(queue.clone(), memory_allocator.clone(), image_format);
 
         let max_chunks = self.render_distance_xz * self.render_distance_xz * self.render_distance_y;
-        self.batch_mesher = Some(GpuBatchMesher::new(
+        self.gpu_pipeline = Some(GpuPipeline::new(
             device.clone(),
             queue.clone(),
             memory_allocator.clone(),
             max_chunks.max(100_000),
-        ));
-
-        self.world_generator = Some(GpuWorldGenerator::new(
-            device.clone(),
-            queue.clone(),
-            memory_allocator.clone(),
         ));
 
         self.vulkan = Some(VulkanContext {
@@ -265,48 +256,57 @@ impl App {
         self.window = Some(window);
     }
 
-    fn generate_terrain(&mut self) {
+    fn generate_world(&mut self) {
         let chunks_xz = self.render_distance_xz;
         let chunks_y = self.render_distance_y;
-        let total = chunks_xz * chunks_xz * chunks_y;
+        let dims = WorldDimensions::new(chunks_xz, chunks_y, chunks_xz);
+        let chunk_count = dims.total_chunks();
+
         println!(
-            "🌍 Generating terrain on GPU ({}x{}x{} = {} chunks)...",
-            chunks_xz, chunks_y, chunks_xz, total
+            "\n🌍 Generating world ({}x{}x{} = {} chunks)...",
+            chunks_xz, chunks_y, chunks_xz, chunk_count
         );
 
-        let dims = WorldDimensions::new(chunks_xz, chunks_y, chunks_xz);
+        // Recreate pipeline if needed for larger worlds
+        let vulkan = self.vulkan.as_ref().unwrap();
+        self.gpu_pipeline = Some(GpuPipeline::new(
+            vulkan.device.clone(),
+            vulkan.queue.clone(),
+            vulkan.memory_allocator.clone(),
+            chunk_count.max(100_000),
+        ));
 
-        let chunks = self
-            .world_generator
-            .as_ref()
-            .unwrap()
-            .generate(&dims, &self.gen_params);
+        let pipeline = self.gpu_pipeline.as_ref().unwrap();
 
-        self.chunks = Some(chunks);
+        // ONE call: worldgen + neighbors + positions + meshing
+        let buffers = pipeline.generate_and_mesh(&dims, &self.gen_params);
+
+        // Readback chunks to CPU only if animations need them
+        if self.animation.is_some() {
+            self.chunks = Some(pipeline.readback_chunks(&dims));
+        } else {
+            self.chunks = None;
+        }
+
+        println!("   Total quads: {}", buffers.total_quads);
+        self.world_buffers = Some(buffers);
         self.world_dims = Some(dims);
     }
 
     fn remesh_chunks(&mut self) {
-        let mesher = self.batch_mesher.as_ref().unwrap();
+        let pipeline = self.gpu_pipeline.as_ref().unwrap();
         let chunks = self.chunks.as_ref().unwrap();
         let dims = self.world_dims.as_ref().unwrap();
 
-        let chunk_count = dims.total_chunks();
-        println!("🔧 Remeshing {} chunks...", chunk_count);
+        println!("🔧 Remeshing {} chunks...", dims.total_chunks());
         let start = Instant::now();
 
-        let buffers = mesher.mesh_grid_3d(chunks, dims);
+        let buffers = pipeline.mesh_from_cpu(chunks, dims);
 
         println!("   ✓ Meshed in {:?}", start.elapsed());
         println!("   Total quads: {}", buffers.total_quads);
-        println!("   Draw calls: 1");
 
         self.world_buffers = Some(buffers);
-    }
-
-    fn generate_world(&mut self) {
-        self.generate_terrain();
-        self.remesh_chunks();
     }
 
     fn handle_keyboard(&mut self, key: KeyCode, pressed: bool) {
@@ -336,12 +336,14 @@ impl App {
             }
 
             KeyCode::KeyR if pressed => {
-                println!();
-                self.remesh_chunks();
+                if self.chunks.is_some() {
+                    self.remesh_chunks();
+                } else {
+                    println!("⚠️  No CPU chunks available. Press G to generate with readback.");
+                }
             }
 
             KeyCode::KeyG if pressed => {
-                println!();
                 self.generate_world();
             }
 
@@ -386,39 +388,60 @@ impl App {
             KeyCode::Digit1 if pressed => {
                 self.animation = Some(Box::new(WaveAnimation::new()));
                 self.animation_time = 0.0;
+                // Need CPU chunks for animation
+                if self.chunks.is_none() {
+                    if let (Some(pipeline), Some(dims)) =
+                        (self.gpu_pipeline.as_ref(), self.world_dims.as_ref())
+                    {
+                        self.chunks = Some(pipeline.readback_chunks(dims));
+                    }
+                }
                 println!("🎬 Animation: Sine Wave");
             }
             KeyCode::Digit2 if pressed => {
                 self.animation = Some(Box::new(MatrixRainAnimation::new(self.render_distance_xz)));
                 self.animation_time = 0.0;
+                if self.chunks.is_none() {
+                    if let (Some(pipeline), Some(dims)) =
+                        (self.gpu_pipeline.as_ref(), self.world_dims.as_ref())
+                    {
+                        self.chunks = Some(pipeline.readback_chunks(dims));
+                    }
+                }
                 println!("🎬 Animation: Matrix Rain");
             }
             KeyCode::Digit3 if pressed => {
                 self.animation = Some(Box::new(PulsarAnimation::new()));
                 self.animation_time = 0.0;
+                if self.chunks.is_none() {
+                    if let (Some(pipeline), Some(dims)) =
+                        (self.gpu_pipeline.as_ref(), self.world_dims.as_ref())
+                    {
+                        self.chunks = Some(pipeline.readback_chunks(dims));
+                    }
+                }
                 println!("🎬 Animation: Pulsar");
             }
             KeyCode::Digit0 if pressed => {
                 self.animation = None;
-                println!("🎬 Animation: OFF");
+                // Free CPU chunks when animation is off
+                self.chunks = None;
+                println!("🎬 Animation: OFF (CPU chunks freed)");
             }
 
-            // Управление параметрами генерации
             KeyCode::F1 if pressed => {
                 self.gen_params.seed = self.gen_params.seed.wrapping_add(1);
                 println!("🌱 Seed: {} — press G to regenerate", self.gen_params.seed);
             }
             KeyCode::F2 if pressed => {
-                self.gen_params.cave_threshold += 0.02;
-                self.gen_params.cave_threshold = self.gen_params.cave_threshold.min(0.8);
+                self.gen_params.cave_threshold = (self.gen_params.cave_threshold + 0.02).min(0.8);
                 println!(
                     "🕳️  Cave threshold: {:.2} — press G to regenerate",
                     self.gen_params.cave_threshold
                 );
             }
             KeyCode::F3 if pressed => {
-                self.gen_params.cave_threshold -= 0.02;
-                self.gen_params.cave_threshold = self.gen_params.cave_threshold.max(0.0);
+                self.gen_params.cave_threshold = (self.gen_params.cave_threshold - 0.02).max(0.0);
                 println!(
                     "🕳️  Cave threshold: {:.2} — press G to regenerate",
                     self.gen_params.cave_threshold
@@ -637,6 +660,7 @@ impl ApplicationHandler for App {
         self.generate_world();
         self.initialized = true;
 
+        println!();
         println!("═══════════════════════════════════════════════════════════════");
         println!("  🎮 CONTROLS:");
         println!("     WASD       - Move");
@@ -645,8 +669,8 @@ impl ApplicationHandler for App {
         println!("     Q/E        - Decrease/Increase speed");
         println!("     Mouse      - Look around (click to capture)");
         println!("     Escape     - Release cursor");
-        println!("     R          - Remesh only (fast)");
-        println!("     G          - Regenerate world (GPU terrain + mesh)");
+        println!("     R          - Remesh only (needs CPU chunks)");
+        println!("     G          - Regenerate world (full GPU pipeline)");
         println!("     +/-        - Change XZ render distance");
         println!("     ]/[        - Change Y render distance (height)");
         println!("     1/2/3/0    - Animations (wave/matrix/pulsar/off)");

@@ -26,21 +26,13 @@ use vulkano::{
 
 use crate::{
     chunk::ChunkBinary,
-    types::{ChunkGpuData, QuadData, WorldDimensions},
+    types::{ChunkGpuData, GpuWorldBuffers, QuadData, WorldDimensions},
 };
-
-/// Буферы для рендеринга — готовы к 1 draw call
-pub struct GpuWorldBuffers {
-    pub quad_buffer: Subbuffer<[QuadData]>,
-    pub chunk_positions_buffer: Subbuffer<[ChunkGpuData]>,
-    pub total_quads: u32,
-    pub chunk_count: u32,
-}
 
 mod batch_mesh_shader {
     vulkano_shaders::shader! {
-                                            ty: "compute",
-                                            src: r"
+                                                                ty: "compute",
+                                                                src: r"
 #version 450
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -231,7 +223,7 @@ void main() {
     }
 }
 "
-                                        }
+                                                            }
 }
 
 pub struct GpuBatchMesher {

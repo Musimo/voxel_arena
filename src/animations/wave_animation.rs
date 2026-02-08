@@ -33,8 +33,8 @@ impl WorldAnimation for WaveAnimation {
         _delta: f32,
     ) -> bool {
         // Flatten to parallel iteration over all chunks
-        let size_y = dims.size_y;
-        let size_z = dims.size_z;
+        // let size_y = dims.size_y;
+        // let size_z = dims.size_z;
         let speed = self.speed;
         let amplitude = self.amplitude;
         let wavelength = self.wavelength;

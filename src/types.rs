@@ -1,7 +1,7 @@
 // types.rs — Все GPU-типы данных
 
 use bytemuck::{Pod, Zeroable};
-use vulkano::pipeline::graphics::vertex_input::Vertex;
+use vulkano::{buffer::Subbuffer, pipeline::graphics::vertex_input::Vertex};
 
 /// Вертекс базового quad-а (инстансируется)
 #[repr(C)]
@@ -112,4 +112,12 @@ impl WorldDimensions {
         let cz = rem % self.size_z;
         (cx, cy, cz)
     }
+}
+
+/// Буферы для рендеринга — готовы к 1 draw call
+pub struct GpuWorldBuffers {
+    pub quad_buffer: Subbuffer<[QuadData]>,
+    pub chunk_positions_buffer: Subbuffer<[ChunkGpuData]>,
+    pub total_quads: u32,
+    pub chunk_count: u32,
 }

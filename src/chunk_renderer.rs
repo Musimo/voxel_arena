@@ -33,10 +33,7 @@ use vulkano::{
     sync::GpuFuture,
 };
 
-use crate::{
-    gpu_batch_mesher::GpuWorldBuffers,
-    types::{QuadData, QuadVertex},
-};
+use crate::types::{GpuWorldBuffers, QuadData, QuadVertex};
 
 use crate::render_buffers::StaticBuffers;
 use crate::shaders::{fs, vs};

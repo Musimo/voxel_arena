@@ -140,6 +140,16 @@ impl App {
         let (physical_device, queue_family_index) = instance
             .enumerate_physical_devices()
             .unwrap()
+            .inspect(|p| {
+                let feats = p.supported_features();
+                println!(
+                    "GPU: {} ({:?}) | multi_draw_indirect: {} | shader_draw_parameters: {}",
+                    p.properties().device_name,
+                    p.properties().device_type,
+                    feats.multi_draw_indirect,
+                    feats.shader_draw_parameters,
+                );
+            })
             .filter(|p| p.supported_extensions().contains(&device_extensions))
             .filter(|p| p.supported_features().contains(&device_features))
             .filter_map(|p| {
@@ -154,8 +164,8 @@ impl App {
                     .map(|i| (p, i as u32))
             })
             .min_by_key(|(p, _)| match p.properties().device_type {
-                PhysicalDeviceType::DiscreteGpu => 0,
-                PhysicalDeviceType::IntegratedGpu => 1,
+                PhysicalDeviceType::DiscreteGpu => 1,
+                PhysicalDeviceType::IntegratedGpu => 0,
                 _ => 2,
             })
             .expect("No suitable GPU found");

@@ -35,7 +35,7 @@ pub struct QuadData {
     #[format(R32_UINT)]
     pub packed_data: u32,
     #[format(R32_UINT)]
-    pub chunk_idx: u32,
+    pub chunk_idx_ao: u32,
 }
 
 impl QuadData {
@@ -48,16 +48,31 @@ impl QuadData {
                 | (((w - 1) & 31) << 15)
                 | (((h - 1) & 31) << 20)
                 | ((face & 7) << 25),
-            chunk_idx,
+            chunk_idx_ao: chunk_idx & 0xFFFFF,
         }
     }
 
     #[inline]
-    pub const fn from_raw(packed_data: u32, chunk_idx: u32) -> Self {
+    pub const fn from_raw(packed_data: u32, chunk_idx_ao: u32) -> Self {
         Self {
             packed_data,
-            chunk_idx,
+            chunk_idx_ao,
         }
+    }
+
+    #[inline]
+    pub const fn get_chunk_idx(&self) -> u32 {
+        self.chunk_idx_ao & 0xFFFFF
+    }
+
+    #[inline]
+    pub const fn get_ao(&self) -> [u32; 4] {
+        [
+            (self.chunk_idx_ao >> 20) & 3,
+            (self.chunk_idx_ao >> 22) & 3,
+            (self.chunk_idx_ao >> 24) & 3,
+            (self.chunk_idx_ao >> 26) & 3,
+        ]
     }
 }
 

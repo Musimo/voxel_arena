@@ -12,6 +12,7 @@ glam = "0.28"
 bytemuck = { version = "1.14", features = ["derive"] }
 rayon = "1.10"
 rand = "0.9"
+serde = "1.0.228"
 
 [profile.release]
 opt-level = 3

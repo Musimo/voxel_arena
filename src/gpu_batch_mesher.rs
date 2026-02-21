@@ -579,6 +579,10 @@ impl GpuBatchMesher {
                 .chunk_positions_buffer
                 .clone()
                 .slice(0..chunk_count as u64),
+            chunks_buffer: self
+                .chunks_buffer
+                .clone()
+                .slice(0..(chunk_count * 1024) as u64),
             total_quads,
             chunk_count: chunk_count as u32,
         }

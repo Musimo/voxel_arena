@@ -31,13 +31,14 @@ use crate::animations::wave_animation::WaveAnimation;
 use crate::animations::{
     city_growth_animation::CityGrowthAnimation, matrix_rain_animation::MatrixRainAnimation,
 };
+use crate::bench::BenchmarkSystem;
 use crate::camera::Camera;
 use crate::chunk::ChunkBinary;
 use crate::chunk_renderer::ChunkRenderer;
 use crate::gpu_pipeline::GpuPipeline;
 use crate::gpu_world_gen::WorldGenParams;
 use crate::shaders::vs;
-use crate::types::WorldDimensions;
+use crate::types::{WorldDimensions, WorldInfoGpu};
 use crate::{animations::WorldAnimation, types::GpuWorldBuffers};
 
 struct VulkanContext {
@@ -58,18 +59,14 @@ pub struct App {
     world_buffers: Option<GpuWorldBuffers>,
     gpu_pipeline: Option<GpuPipeline>,
 
-    // Chunks on CPU — only needed for animations
     chunks: Option<Vec<Vec<Vec<ChunkBinary>>>>,
     world_dims: Option<WorldDimensions>,
+    world_info: WorldInfoGpu,
 
     camera: Camera,
     cursor_captured: bool,
 
     last_frame_time: Instant,
-    frame_count: u32,
-    fps_timer: Instant,
-    current_fps: u32,
-
     recreate_swapchain: bool,
     previous_frame_end: Option<Box<dyn GpuFuture>>,
     initialized: bool,
@@ -80,6 +77,9 @@ pub struct App {
     auto_camera: bool,
     gen_params: WorldGenParams,
     city_animation: Option<CityGrowthAnimation>,
+
+    bench: BenchmarkSystem,
+    ao_enabled: bool,
 }
 
 impl App {
@@ -91,12 +91,10 @@ impl App {
             gpu_pipeline: None,
             chunks: None,
             world_dims: None,
+            world_info: WorldInfoGpu::default(),
             camera: Camera::new(Vec3::new(32.0, 50.0, 32.0), 1.0),
             cursor_captured: false,
             last_frame_time: Instant::now(),
-            frame_count: 0,
-            fps_timer: Instant::now(),
-            current_fps: 0,
             recreate_swapchain: false,
             previous_frame_end: None,
             initialized: false,
@@ -107,6 +105,8 @@ impl App {
             auto_camera: false,
             gen_params: WorldGenParams::default(),
             city_animation: None,
+            bench: BenchmarkSystem::new(),
+            ao_enabled: true,
         }
     }
 
@@ -140,16 +140,6 @@ impl App {
         let (physical_device, queue_family_index) = instance
             .enumerate_physical_devices()
             .unwrap()
-            .inspect(|p| {
-                let feats = p.supported_features();
-                println!(
-                    "GPU: {} ({:?}) | multi_draw_indirect: {} | shader_draw_parameters: {}",
-                    p.properties().device_name,
-                    p.properties().device_type,
-                    feats.multi_draw_indirect,
-                    feats.shader_draw_parameters,
-                );
-            })
             .filter(|p| p.supported_extensions().contains(&device_extensions))
             .filter(|p| p.supported_features().contains(&device_features))
             .filter_map(|p| {
@@ -164,8 +154,8 @@ impl App {
                     .map(|i| (p, i as u32))
             })
             .min_by_key(|(p, _)| match p.properties().device_type {
-                PhysicalDeviceType::DiscreteGpu => 1,
-                PhysicalDeviceType::IntegratedGpu => 0,
+                PhysicalDeviceType::DiscreteGpu => 0,
+                PhysicalDeviceType::IntegratedGpu => 1,
                 _ => 2,
             })
             .expect("No suitable GPU found");
@@ -271,7 +261,6 @@ impl App {
     }
 
     fn generate_world(&mut self) {
-        // Reset animations when regenerating
         self.city_animation = None;
         self.animation = None;
         self.chunks = None;
@@ -287,23 +276,45 @@ impl App {
             chunks_xz, chunks_y, chunks_xz, chunk_count
         );
 
-        // Recreate pipeline if needed for larger worlds
         let vulkan = self.vulkan.as_ref().unwrap();
+
+        // Allocate for actual size + 20% headroom, minimum 64
+        let max_chunks = ((chunk_count as f64 * 1.2) as usize).max(64);
+
         self.gpu_pipeline = Some(GpuPipeline::new(
             vulkan.device.clone(),
             vulkan.queue.clone(),
             vulkan.memory_allocator.clone(),
-            chunk_count.max(100_000),
+            max_chunks,
         ));
 
         let pipeline = self.gpu_pipeline.as_ref().unwrap();
-
-        // ONE call: worldgen + neighbors + positions + meshing
         let buffers = pipeline.generate_and_mesh(&dims, &self.gen_params);
 
-        println!("   Total quads: {}", buffers.total_quads);
+        // Record with actual allocation sizes
+        let max_quads = pipeline.max_total_quads();
+        self.bench.record_memory(
+            chunk_count,
+            buffers.total_quads,
+            false,
+            max_chunks,
+            max_quads,
+        );
+
+        let extent = vulkan.swapchain.image_extent();
+        self.bench.record_buffer_sizes(
+            max_chunks,
+            max_quads,
+            extent,
+            vulkan.swapchain_images.len(),
+        );
+        self.bench.query_vulkan_heaps(&vulkan.device);
+
+        self.world_info = dims.to_gpu();
         self.world_buffers = Some(buffers);
         self.world_dims = Some(dims);
+
+        self.bench.print_full_report();
     }
 
     fn remesh_chunks(&mut self) {
@@ -311,13 +322,15 @@ impl App {
         let chunks = self.chunks.as_ref().unwrap();
         let dims = self.world_dims.as_ref().unwrap();
 
-        println!("🔧 Remeshing {} chunks...", dims.total_chunks());
-        let start = Instant::now();
-
         let buffers = pipeline.mesh_from_cpu(chunks, dims);
 
-        println!("   ✓ Meshed in {:?}", start.elapsed());
-        println!("   Total quads: {}", buffers.total_quads);
+        self.bench.record_memory(
+            dims.total_chunks(),
+            buffers.total_quads,
+            true,
+            pipeline.max_chunks(),
+            pipeline.max_total_quads(),
+        );
 
         self.world_buffers = Some(buffers);
     }
@@ -333,11 +346,11 @@ impl App {
 
             KeyCode::KeyQ if pressed => {
                 self.camera.speed = (self.camera.speed * 0.5).max(1.0);
-                println!("🚀 Camera speed: {:.1}", self.camera.speed);
+                println!("🚀 Speed: {:.1}", self.camera.speed);
             }
             KeyCode::KeyE if pressed => {
                 self.camera.speed = (self.camera.speed * 2.0).min(10000.0);
-                println!("🚀 Camera speed: {:.1}", self.camera.speed);
+                println!("🚀 Speed: {:.1}", self.camera.speed);
             }
 
             KeyCode::Escape if pressed => {
@@ -351,57 +364,39 @@ impl App {
             KeyCode::KeyR if pressed => {
                 if self.chunks.is_some() {
                     self.remesh_chunks();
-                } else {
-                    println!("⚠️  No CPU chunks available. Press G to generate with readback.");
                 }
             }
 
-            KeyCode::KeyG if pressed => {
-                self.generate_world();
-            }
+            KeyCode::KeyG if pressed => self.generate_world(),
+
+            KeyCode::KeyB if pressed => self.bench.print_full_report(),
 
             KeyCode::Equal if pressed => {
                 self.render_distance_xz += 2;
-                let total =
-                    self.render_distance_xz * self.render_distance_xz * self.render_distance_y;
                 println!(
-                    "📦 Render distance: {}x{}x{} ({} chunks) - press G to apply",
-                    self.render_distance_xz, self.render_distance_y, self.render_distance_xz, total
+                    "📦 RD: {}x{}x{} - press G",
+                    self.render_distance_xz, self.render_distance_y, self.render_distance_xz
                 );
             }
             KeyCode::Minus if pressed => {
                 self.render_distance_xz = self.render_distance_xz.saturating_sub(2).max(1);
-                let total =
-                    self.render_distance_xz * self.render_distance_xz * self.render_distance_y;
                 println!(
-                    "📦 Render distance: {}x{}x{} ({} chunks) - press G to apply",
-                    self.render_distance_xz, self.render_distance_y, self.render_distance_xz, total
+                    "📦 RD: {}x{}x{} - press G",
+                    self.render_distance_xz, self.render_distance_y, self.render_distance_xz
                 );
             }
-
             KeyCode::BracketRight if pressed => {
                 self.render_distance_y += 1;
-                let total =
-                    self.render_distance_xz * self.render_distance_xz * self.render_distance_y;
-                println!(
-                    "📦 World height: {} Y-chunks ({} total) - press G to apply",
-                    self.render_distance_y, total
-                );
+                println!("📦 Height: {} - press G", self.render_distance_y);
             }
             KeyCode::BracketLeft if pressed => {
                 self.render_distance_y = self.render_distance_y.saturating_sub(1).max(1);
-                let total =
-                    self.render_distance_xz * self.render_distance_xz * self.render_distance_y;
-                println!(
-                    "📦 World height: {} Y-chunks ({} total) - press G to apply",
-                    self.render_distance_y, total
-                );
+                println!("📦 Height: {} - press G", self.render_distance_y);
             }
 
             KeyCode::Digit1 if pressed => {
                 self.animation = Some(Box::new(WaveAnimation::new()));
                 self.animation_time = 0.0;
-                // Need CPU chunks for animation
                 if self.chunks.is_none() {
                     if let (Some(pipeline), Some(dims)) =
                         (self.gpu_pipeline.as_ref(), self.world_dims.as_ref())
@@ -409,7 +404,7 @@ impl App {
                         self.chunks = Some(pipeline.readback_chunks(dims));
                     }
                 }
-                println!("🎬 Animation: Sine Wave");
+                println!("🎬 Wave");
             }
             KeyCode::Digit2 if pressed => {
                 self.animation = Some(Box::new(MatrixRainAnimation::new(self.render_distance_xz)));
@@ -421,7 +416,7 @@ impl App {
                         self.chunks = Some(pipeline.readback_chunks(dims));
                     }
                 }
-                println!("🎬 Animation: Matrix Rain");
+                println!("🎬 Matrix");
             }
             KeyCode::Digit3 if pressed => {
                 self.animation = Some(Box::new(PulsarAnimation::new()));
@@ -433,13 +428,11 @@ impl App {
                         self.chunks = Some(pipeline.readback_chunks(dims));
                     }
                 }
-                println!("🎬 Animation: Pulsar");
+                println!("🎬 Pulsar");
             }
             KeyCode::Digit4 if pressed => {
-                // Disable CPU-based animations
                 self.animation = None;
                 self.chunks = None;
-
                 let vulkan = self.vulkan.as_ref().unwrap();
                 self.city_animation = Some(CityGrowthAnimation::new(
                     vulkan.device.clone(),
@@ -448,50 +441,41 @@ impl App {
                     self.render_distance_xz,
                 ));
                 self.animation_time = 0.0;
-                println!("🎬 Animation: City Growth");
+                println!("🎬 City");
             }
-
             KeyCode::Digit0 if pressed => {
                 self.animation = None;
                 self.city_animation = None;
                 self.chunks = None;
-                println!("🎬 Animation: OFF");
+                println!("🎬 OFF");
             }
 
             KeyCode::F1 if pressed => {
                 self.gen_params.seed = self.gen_params.seed.wrapping_add(1);
-                println!("🌱 Seed: {} — press G to regenerate", self.gen_params.seed);
+                println!("🌱 Seed: {} — G to regen", self.gen_params.seed);
             }
             KeyCode::F2 if pressed => {
                 self.gen_params.cave_threshold = (self.gen_params.cave_threshold + 0.02).min(0.8);
-                println!(
-                    "🕳️  Cave threshold: {:.2} — press G to regenerate",
-                    self.gen_params.cave_threshold
-                );
+                println!("🕳️  Caves: {:.2}", self.gen_params.cave_threshold);
             }
             KeyCode::F3 if pressed => {
                 self.gen_params.cave_threshold = (self.gen_params.cave_threshold - 0.02).max(0.0);
-                println!(
-                    "🕳️  Cave threshold: {:.2} — press G to regenerate",
-                    self.gen_params.cave_threshold
-                );
+                println!("🕳️  Caves: {:.2}", self.gen_params.cave_threshold);
             }
             KeyCode::F4 if pressed => {
                 self.gen_params.surface_amplitude += 5.0;
-                println!(
-                    "⛰️  Surface amplitude: {:.0} — press G to regenerate",
-                    self.gen_params.surface_amplitude
-                );
+                println!("⛰️  Amplitude: {:.0}", self.gen_params.surface_amplitude);
             }
             KeyCode::F5 if pressed => {
                 self.gen_params.surface_amplitude =
                     (self.gen_params.surface_amplitude - 5.0).max(5.0);
-                println!(
-                    "⛰️  Surface amplitude: {:.0} — press G to regenerate",
-                    self.gen_params.surface_amplitude
-                );
+                println!("⛰️  Amplitude: {:.0}", self.gen_params.surface_amplitude);
             }
-
+            KeyCode::F6 if pressed => {
+                self.ao_enabled = !self.ao_enabled;
+                self.world_info.ao_enabled = if self.ao_enabled { 1 } else { 0 };
+                println!("💡 AO: {}", if self.ao_enabled { "ON" } else { "OFF" });
+            }
             _ => {}
         }
     }
@@ -618,6 +602,7 @@ impl App {
             vulkan.depth_buffer.clone(),
             mvp_buffer,
             world_buffers,
+            &self.world_info,
         );
 
         let present_future = after_render
@@ -636,38 +621,24 @@ impl App {
                 self.previous_frame_end = Some(sync::now(vulkan.device.clone()).boxed());
             }
             Err(e) => {
-                println!("Failed to present: {e}");
+                println!("Present error: {e}");
                 self.previous_frame_end = Some(sync::now(vulkan.device.clone()).boxed());
             }
         }
 
-        self.frame_count += 1;
-        if self.fps_timer.elapsed().as_secs_f32() >= 1.0 {
-            self.current_fps = self.frame_count;
-            self.frame_count = 0;
-            self.fps_timer = Instant::now();
-
-            let dims_str = if let Some(dims) = &self.world_dims {
-                format!(
-                    "{}x{}x{} = {}",
-                    dims.size_x,
-                    dims.size_y,
-                    dims.size_z,
-                    dims.total_chunks()
-                )
-            } else {
-                "N/A".to_string()
-            };
-
+        // Update title
+        if let Some(dims) = &self.world_dims {
             if let Some(window) = &self.window {
-                window.set_title(&format!(
-                    "Chunk Renderer | FPS: {} | Pos: ({:.1}, {:.1}, {:.1}) | Chunks: {}",
-                    self.current_fps,
-                    self.camera.position.x,
-                    self.camera.position.y,
-                    self.camera.position.z,
-                    dims_str
-                ));
+                let title = self.bench.title_string(
+                    [
+                        self.camera.position.x,
+                        self.camera.position.y,
+                        self.camera.position.z,
+                    ],
+                    dims.total_chunks(),
+                    dims,
+                );
+                window.set_title(&title);
             }
         }
     }
@@ -692,32 +663,25 @@ impl ApplicationHandler for App {
         println!();
         println!("═══════════════════════════════════════════════════════════════");
         println!("  🎮 CONTROLS:");
-        println!("     WASD       - Move");
-        println!("     Space      - Up");
-        println!("     Shift      - Down");
-        println!("     Q/E        - Decrease/Increase speed");
-        println!("     Mouse      - Look around (click to capture)");
-        println!("     Escape     - Release cursor");
-        println!("     R          - Remesh only (needs CPU chunks)");
-        println!("     G          - Regenerate world (full GPU pipeline)");
-        println!("     +/-        - Change XZ render distance");
-        println!("     ]/[        - Change Y render distance (height)");
-        println!("     1/2/3/0    - Animations (wave/matrix/pulsar/off)");
-        println!("     F1         - Next seed");
-        println!("     F2/F3      - More/fewer caves");
-        println!("     F4/F5      - Higher/lower terrain");
+        println!("     WASD/Space/Shift  - Move");
+        println!("     Q/E               - Speed ±");
+        println!("     Mouse             - Look (click to capture)");
+        println!("     Escape            - Release cursor");
+        println!("     G                 - Regenerate world");
+        println!("     R                 - Remesh (needs CPU chunks)");
+        println!("     B                 - Print benchmark report");
+        println!("     +/-               - XZ render distance");
+        println!("     ]/[               - Y render distance");
+        println!("     1/2/3/4/0         - Animations");
+        println!("     F1-F5             - World params");
+        println!("     F6                - Toggle AO");
         println!("═══════════════════════════════════════════════════════════════");
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => {
-                event_loop.exit();
-            }
-
-            WindowEvent::Resized(_) => {
-                self.recreate_swapchain = true;
-            }
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(_) => self.recreate_swapchain = true,
 
             WindowEvent::KeyboardInput {
                 event:
@@ -742,13 +706,15 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::RedrawRequested => {
+                self.bench.begin_frame();
+
                 let now = Instant::now();
                 let delta_time = now.duration_since(self.last_frame_time).as_secs_f32();
                 self.last_frame_time = now;
 
                 self.camera.update(delta_time);
 
-                // ═══ GPU City Animation ═══
+                // GPU City Animation
                 if let (Some(city), Some(pipeline), Some(dims)) = (
                     &mut self.city_animation,
                     &self.gpu_pipeline,
@@ -763,7 +729,7 @@ impl ApplicationHandler for App {
                         self.world_buffers = Some(buffers);
                     }
                 }
-                // ═══ CPU Animations (wave/matrix/pulsar) ═══
+                // CPU Animations
                 else {
                     let mut needs_remesh = false;
                     let mut new_camera_pos = None;
@@ -793,6 +759,7 @@ impl ApplicationHandler for App {
                 }
 
                 self.render();
+                self.bench.end_frame();
             }
 
             _ => {}

@@ -39,12 +39,12 @@ uint packQuad(uint x, uint y, uint z, uint w, uint h, uint face) {
         | ((face & 7u) << 25);
 }
 
-uint getColumn(uint chunk_base, uint x, uint z) {
-    return all_chunks[chunk_base + x + z * 32u];
+uint getColumn(uint cb, uint x, uint z) {
+    return all_chunks[cb + x + z * 32u];
 }
 
-uint getNeighbor(uint neighbor_base, uint offset) {
-    return all_neighbors[neighbor_base + offset];
+uint getNeighbor(uint nb, uint off) {
+    return all_neighbors[nb + off];
 }
 
 uint countTrailingOnes(uint x) {
@@ -57,8 +57,7 @@ uint countTrailingOnes(uint x) {
 bool hasExactStripe(uint bits, uint y, uint h) {
     if (((bits >> y) & 1u) == 0u) return false;
     if (y > 0u && ((bits >> (y - 1u)) & 1u) == 1u) return false;
-    uint stripe_h = countTrailingOnes(bits >> y);
-    return stripe_h == h;
+    return countTrailingOnes(bits >> y) == h;
 }
 
 void main() {
@@ -75,7 +74,6 @@ void main() {
 
     uint visible_bits = 0u;
 
-    // Phase 1: Compute visible faces
     if (face == 0u) {
         uint col_here = getColumn(chunk_base, slice_idx, tid);
         uint col_next = (slice_idx < 31u)
@@ -135,7 +133,6 @@ void main() {
 
         uint y = uint(first);
         uint h = countTrailingOnes(bits >> y);
-
         if (h == 0u) {
             bits &= ~(1u << y);
             continue;
@@ -143,50 +140,41 @@ void main() {
 
         bool is_left_edge = (row == 0u);
         if (!is_left_edge) {
-            uint left_bits = s_plane[row - 1u];
-            is_left_edge = !hasExactStripe(left_bits, y, h);
+            is_left_edge = !hasExactStripe(s_plane[row - 1u], y, h);
         }
 
         if (is_left_edge) {
             uint w = 1u;
             while (row + w < 32u) {
-                uint right_bits = s_plane[row + w];
-                if (!hasExactStripe(right_bits, y, h)) break;
+                if (!hasExactStripe(s_plane[row + w], y, h)) break;
                 w++;
             }
 
-            uint qx, qy, qz, qw, qh;
-
-            if (face == 0u || face == 1u) {
+            uint qx, qy, qz;
+            if (face <= 1u) {
                 qx = slice_idx;
                 qy = y;
                 qz = row;
-                qw = w;
-                qh = h;
             }
-            else if (face == 2u || face == 3u) {
+            else if (face <= 3u) {
                 qx = row;
                 qy = slice_idx;
                 qz = y;
-                qw = w;
-                qh = h;
             }
             else {
                 qx = row;
                 qy = y;
                 qz = slice_idx;
-                qw = w;
-                qh = h;
             }
 
-            uint quad_idx = atomicAdd(global_quad_count, 1u);
-            if (quad_idx < params.max_total_quads) {
-                output_quads[quad_idx].packed_data = packQuad(qx, qy, qz, qw, qh, face);
-                output_quads[quad_idx].chunk_idx = chunk_idx;
+            uint qi = atomicAdd(global_quad_count, 1u);
+            if (qi < params.max_total_quads) {
+                output_quads[qi].packed_data = packQuad(qx, qy, qz, w, h, face);
+                output_quads[qi].chunk_idx = chunk_idx;
             }
         }
 
-        uint h_mask = (h >= 32u) ? 0xFFFFFFFFu : ((1u << h) - 1u);
-        bits &= ~(h_mask << y);
+        uint hm = (h >= 32u) ? 0xFFFFFFFFu : ((1u << h) - 1u);
+        bits &= ~(hm << y);
     }
 }

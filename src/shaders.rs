@@ -12,9 +12,37 @@ pub mod fs {
     }
 }
 
-pub mod compute {
+pub mod compute_mesh {
     vulkano_shaders::shader! {
         ty: "compute",
         path: "src/shaders/compute_greedy_mesh.glsl",
+    }
+}
+
+pub mod compute_worldgen {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/compute_worldgen.glsl",
+    }
+}
+
+pub mod compute_neighbors {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/compute_neighbors.glsl",
+    }
+}
+
+pub mod compute_positions {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/compute_positions.glsl",
+    }
+}
+
+pub mod compute_city {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/compute_city.glsl",
     }
 }

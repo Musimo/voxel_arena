@@ -64,16 +64,6 @@ impl QuadData {
     pub const fn get_chunk_idx(&self) -> u32 {
         self.chunk_idx_ao & 0xFFFFF
     }
-
-    #[inline]
-    pub const fn get_ao(&self) -> [u32; 4] {
-        [
-            (self.chunk_idx_ao >> 20) & 3,
-            (self.chunk_idx_ao >> 22) & 3,
-            (self.chunk_idx_ao >> 24) & 3,
-            (self.chunk_idx_ao >> 26) & 3,
-        ]
-    }
 }
 
 /// Позиция чанка для SSBO
@@ -89,6 +79,16 @@ impl ChunkGpuData {
     pub fn new(position: [f32; 3], lod: f32) -> Self {
         Self { position, lod }
     }
+}
+
+/// World dimensions info for GPU
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct WorldInfoGpu {
+    pub size_x: u32,
+    pub size_y: u32,
+    pub size_z: u32,
+    pub ao_enabled: u32,
 }
 
 /// Описание 3D-мира чанков
@@ -112,13 +112,11 @@ impl WorldDimensions {
         self.size_x * self.size_y * self.size_z
     }
 
-    /// Линейный индекс из 3D координат (X-major: x * size_y * size_z + y * size_z + z)
     #[inline]
     pub fn linear_index(&self, cx: usize, cy: usize, cz: usize) -> usize {
         cx * self.size_y * self.size_z + cy * self.size_z + cz
     }
 
-    /// 3D координаты из линейного индекса
     #[inline]
     pub fn coords_from_index(&self, idx: usize) -> (usize, usize, usize) {
         let cx = idx / (self.size_y * self.size_z);
@@ -127,12 +125,22 @@ impl WorldDimensions {
         let cz = rem % self.size_z;
         (cx, cy, cz)
     }
+
+    pub fn to_gpu(&self) -> WorldInfoGpu {
+        WorldInfoGpu {
+            size_x: self.size_x as u32,
+            size_y: self.size_y as u32,
+            size_z: self.size_z as u32,
+            ao_enabled: 1, // AO on by default
+        }
+    }
 }
 
 /// Буферы для рендеринга — готовы к 1 draw call
 pub struct GpuWorldBuffers {
     pub quad_buffer: Subbuffer<[QuadData]>,
     pub chunk_positions_buffer: Subbuffer<[ChunkGpuData]>,
+    pub chunks_buffer: Subbuffer<[u32]>,
     pub total_quads: u32,
     pub chunk_count: u32,
 }

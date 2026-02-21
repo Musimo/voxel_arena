@@ -1,4 +1,4 @@
-// gpu_pipeline.rs — Unified GPU pipeline: worldgen → meshing без CPU roundtrip
+// gpu_pipeline.rs — Unified GPU pipeline: worldgen → meshing
 
 use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
@@ -23,6 +23,7 @@ use vulkano::{
     sync::{self, GpuFuture},
 };
 
+use crate::shaders::{compute_mesh, compute_neighbors, compute_positions, compute_worldgen};
 use crate::types::GpuWorldBuffers;
 use crate::{
     chunk::ChunkBinary,
@@ -30,852 +31,6 @@ use crate::{
     types::{ChunkGpuData, QuadData, WorldDimensions},
 };
 
-// ═══════════════════════════════════════════════════════════════
-// Шейдер генерации мира
-// ═══════════════════════════════════════════════════════════════
-mod worldgen_shader {
-    vulkano_shaders::shader! {
-                    ty: "compute",
-                    src: r"
-#version 450
-
-layout(local_size_x = 32, local_size_y = 32, local_size_z = 1) in;
-
-layout(set = 0, binding = 0) writeonly buffer OutputChunks {
-    uint output_chunks[];
-};
-
-layout(push_constant) uniform PushConstants {
-    uint size_x;
-    uint size_y;
-    uint size_z;
-    uint seed;
-    float surface_scale;
-    float cave_scale;
-    float cave_threshold;
-    float surface_amplitude;
-} params;
-
-uint hash_u32(uint x) {
-    x ^= x >> 16u;
-    x *= 0x45d9f3bu;
-    x ^= x >> 16u;
-    x *= 0x45d9f3bu;
-    x ^= x >> 16u;
-    return x;
-}
-
-uint hash2(uint x, uint y) {
-    uint h = x * 0x9e3779b9u;
-    h ^= y * 0x517cc1b7u;
-    h ^= h >> 16u;
-    h *= 0x85ebca6bu;
-    h ^= h >> 13u;
-    h *= 0xc2b2ae35u;
-    h ^= h >> 16u;
-    return h;
-}
-
-uint hash3(uint x, uint y, uint z) {
-    uint h = x * 0x9e3779b9u;
-    h += y * 0x517cc1b7u;
-    h ^= h >> 16u;
-    h += z * 0x85ebca6bu;
-    h ^= h >> 13u;
-    h *= 0xc2b2ae35u;
-    h ^= h >> 16u;
-    return h;
-}
-
-const vec2 GRAD2[8] = vec2[8](
-    vec2( 1.0,  0.0), vec2(-1.0,  0.0),
-    vec2( 0.0,  1.0), vec2( 0.0, -1.0),
-    vec2( 0.7071,  0.7071), vec2(-0.7071,  0.7071),
-    vec2( 0.7071, -0.7071), vec2(-0.7071, -0.7071)
-);
-
-vec2 grad2d(ivec2 ip, uint s) {
-    return GRAD2[hash2(uint(ip.x) + s, uint(ip.y) + s * 37u) & 7u];
-}
-
-const float F2 = 0.36602540378;
-const float G2 = 0.21132486540;
-
-float simplex2d(vec2 p, uint s) {
-    vec2 sv = p + (p.x + p.y) * F2;
-    ivec2 i = ivec2(floor(sv));
-    float t = float(i.x + i.y) * G2;
-    vec2 a = p - (vec2(i) - t);
-
-    ivec2 i1 = (a.x > a.y) ? ivec2(1, 0) : ivec2(0, 1);
-    vec2 b = a - vec2(i1) + G2;
-    vec2 c = a - 1.0 + 2.0 * G2;
-
-    vec3 w = max(0.5 - vec3(dot(a,a), dot(b,b), dot(c,c)), 0.0);
-    w *= w;
-    w *= w;
-
-    return dot(w, vec3(
-        dot(a, grad2d(i, s)),
-        dot(b, grad2d(i + i1, s)),
-        dot(c, grad2d(i + 1, s))
-    )) * 70.0;
-}
-
-float fbm2d(vec2 p, uint octaves, float persist, float lac, uint s) {
-    float val = 0.0, amp = 1.0, maxAmp = 0.0, freq = 1.0;
-    for (uint i = 0u; i < octaves; i++) {
-        val += simplex2d(p * freq, s + i * 0x12345u) * amp;
-        maxAmp += amp;
-        amp *= persist;
-        freq *= lac;
-    }
-    return val / maxAmp;
-}
-
-vec3 cell_point(ivec3 cell, uint s) {
-    uint h = hash3(uint(cell.x) + s, uint(cell.y) + s * 37u, uint(cell.z) + s * 59u);
-    return vec3(cell) + vec3(
-        float(h & 0xFFu) / 255.0,
-        float((h >> 8u) & 0xFFu) / 255.0,
-        float((h >> 16u) & 0xFFu) / 255.0
-    );
-}
-
-float cell3d_f1(vec3 p, uint s) {
-    ivec3 ip = ivec3(floor(p));
-    vec3 fp = fract(p);
-    float minDist = 3.0;
-
-    {
-        vec3 pt = cell_point(ip, s);
-        vec3 d = pt - p;
-        minDist = min(minDist, dot(d, d));
-    }
-
-    if (minDist < 0.04) return sqrt(minDist);
-
-    for (int dz = -1; dz <= 1; dz++)
-    for (int dy = -1; dy <= 1; dy++)
-    for (int dx = -1; dx <= 1; dx++) {
-        if (dx == 0 && dy == 0 && dz == 0) continue;
-        vec3 pt = cell_point(ip + ivec3(dx, dy, dz), s);
-        vec3 d = pt - p;
-        minDist = min(minDist, dot(d, d));
-    }
-
-    return sqrt(minDist);
-}
-
-float cell3d_f2f1(vec3 p, uint s) {
-    ivec3 ip = ivec3(floor(p));
-    float d1 = 999.0, d2 = 999.0;
-
-    for (int dz = -1; dz <= 1; dz++)
-    for (int dy = -1; dy <= 1; dy++)
-    for (int dx = -1; dx <= 1; dx++) {
-        vec3 pt = cell_point(ip + ivec3(dx, dy, dz), s);
-        vec3 d = pt - p;
-        float dist = dot(d, d);
-        if (dist < d1) { d2 = d1; d1 = dist; }
-        else if (dist < d2) { d2 = dist; }
-    }
-
-    return sqrt(d2) - sqrt(d1);
-}
-
-void main() {
-    uint local_x = gl_LocalInvocationID.x;
-    uint local_z = gl_LocalInvocationID.y;
-    uint chunk_idx = gl_WorkGroupID.x;
-
-    uint chunks_yz = params.size_y * params.size_z;
-    uint cx = chunk_idx / chunks_yz;
-    uint rem = chunk_idx % chunks_yz;
-    uint cy = rem / params.size_z;
-    uint cz = rem % params.size_z;
-
-    float world_x = float(cx * 32u + local_x);
-    float world_z = float(cz * 32u + local_z);
-    uint chunk_y_start = cy * 32u;
-
-    vec2 sp = vec2(world_x, world_z) * params.surface_scale;
-    float h_base = fbm2d(sp, 5u, 0.5, 2.0, params.seed);
-    float h_detail = fbm2d(sp * 3.0, 2u, 0.4, 2.0, params.seed + 999u);
-
-    float total_height = params.surface_amplitude * 0.5
-                       + h_base * params.surface_amplitude
-                       + h_detail * params.surface_amplitude * 0.1;
-
-    float max_wh = float(params.size_y * 32u);
-    total_height = clamp(total_height, 1.0, max_wh - 1.0);
-
-    if (float(chunk_y_start) >= total_height) {
-        output_chunks[chunk_idx * 1024u + local_x + local_z * 32u] = 0u;
-        return;
-    }
-
-    float chunk_y_end = float(chunk_y_start + 32u);
-    float depth_at_top = total_height - chunk_y_end;
-
-    uint column_bits = 0u;
-
-    if (chunk_y_end <= total_height) {
-        column_bits = 0xFFFFFFFFu;
-
-        if (depth_at_top > 3.0 && params.cave_threshold > 0.0) {
-            for (uint local_y = 0u; local_y < 32u; local_y++) {
-                float world_y = float(chunk_y_start + local_y);
-
-                if (world_y < 2.0) continue;
-
-                float depth = total_height - world_y;
-                float depth_factor = smoothstep(3.0, 15.0, depth);
-
-                if (depth_factor > 0.1) {
-                    vec3 cp = vec3(world_x, world_y, world_z) * params.cave_scale;
-                    float cave = cell3d_f2f1(cp, params.seed + 0x7777u);
-
-                    if (cave < params.cave_threshold) {
-                        column_bits &= ~(1u << local_y);
-                    }
-                }
-            }
-        }
-    } else {
-        uint solid_height = uint(total_height) - chunk_y_start;
-        solid_height = min(solid_height, 32u);
-
-        column_bits = (solid_height >= 32u) ? 0xFFFFFFFFu : ((1u << solid_height) - 1u);
-
-        if (params.cave_threshold > 0.0) {
-            for (uint local_y = 0u; local_y < solid_height; local_y++) {
-                float world_y = float(chunk_y_start + local_y);
-                if (world_y < 2.0) continue;
-
-                float depth = total_height - world_y;
-                float depth_factor = smoothstep(3.0, 15.0, depth);
-
-                if (depth_factor > 0.1) {
-                    vec3 cp = vec3(world_x, world_y, world_z) * params.cave_scale;
-                    float cave = cell3d_f2f1(cp, params.seed + 0x7777u);
-
-                    if (cave < params.cave_threshold) {
-                        column_bits &= ~(1u << local_y);
-                    }
-                }
-            }
-        }
-    }
-
-    output_chunks[chunk_idx * 1024u + local_x + local_z * 32u] = column_bits;
-}
-"
-                }
-}
-
-// ═══════════════════════════════════════════════════════════════
-// Шейдер подготовки соседей
-// ═══════════════════════════════════════════════════════════════
-mod neighbor_prep_shader {
-    vulkano_shaders::shader! {
-                    ty: "compute",
-                    src: r"
-#version 450
-
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
-
-layout(set = 0, binding = 0) readonly buffer AllChunks {
-    uint all_chunks[];
-};
-
-layout(set = 0, binding = 1) writeonly buffer AllNeighbors {
-    uint all_neighbors[];
-};
-
-layout(push_constant) uniform PushConstants {
-    uint size_x;
-    uint size_y;
-    uint size_z;
-} params;
-
-uint getColumn(uint chunk_idx, uint x, uint z) {
-    return all_chunks[chunk_idx * 1024u + x + z * 32u];
-}
-
-void main() {
-    uint chunk_linear = gl_WorkGroupID.x;
-    uint face = gl_WorkGroupID.y;
-    uint tid = gl_LocalInvocationID.x;
-
-    uint chunks_yz = params.size_y * params.size_z;
-    uint cx = chunk_linear / chunks_yz;
-    uint rem_val = chunk_linear % chunks_yz;
-    uint cy = rem_val / params.size_z;
-    uint cz = rem_val % params.size_z;
-
-    uint neighbor_base = chunk_linear * 192u;
-    uint out_offset = neighbor_base + face * 32u + tid;
-
-    uint result = 0u;
-
-    if (face == 0u) {
-        if (cx + 1u < params.size_x) {
-            uint nidx = (cx + 1u) * chunks_yz + cy * params.size_z + cz;
-            result = getColumn(nidx, 0u, tid);
-        }
-    }
-    else if (face == 1u) {
-        if (cx > 0u) {
-            uint nidx = (cx - 1u) * chunks_yz + cy * params.size_z + cz;
-            result = getColumn(nidx, 31u, tid);
-        }
-    }
-    else if (face == 2u) {
-        if (cy + 1u < params.size_y) {
-            uint nidx = cx * chunks_yz + (cy + 1u) * params.size_z + cz;
-            uint bits = 0u;
-            for (uint x = 0u; x < 32u; x++) {
-                if ((getColumn(nidx, x, tid) & 1u) != 0u) {
-                    bits |= (1u << x);
-                }
-            }
-            result = bits;
-        }
-    }
-    else if (face == 3u) {
-        if (cy > 0u) {
-            uint nidx = cx * chunks_yz + (cy - 1u) * params.size_z + cz;
-            uint bits = 0u;
-            for (uint x = 0u; x < 32u; x++) {
-                if (((getColumn(nidx, x, tid) >> 31u) & 1u) != 0u) {
-                    bits |= (1u << x);
-                }
-            }
-            result = bits;
-        }
-    }
-    else if (face == 4u) {
-        if (cz + 1u < params.size_z) {
-            uint nidx = cx * chunks_yz + cy * params.size_z + (cz + 1u);
-            result = getColumn(nidx, tid, 0u);
-        }
-    }
-    else {
-        if (cz > 0u) {
-            uint nidx = cx * chunks_yz + cy * params.size_z + (cz - 1u);
-            result = getColumn(nidx, tid, 31u);
-        }
-    }
-
-    all_neighbors[out_offset] = result;
-}
-"
-                }
-}
-
-// ═══════════════════════════════════════════════════════════════
-// Шейдер подготовки позиций чанков
-// ═══════════════════════════════════════════════════════════════
-mod positions_shader {
-    vulkano_shaders::shader! {
-                    ty: "compute",
-                    src: r"
-#version 450
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(set = 0, binding = 0) writeonly buffer ChunkPositions {
-    vec4 positions[];
-};
-
-layout(push_constant) uniform PushConstants {
-    uint size_x;
-    uint size_y;
-    uint size_z;
-    uint total_chunks;
-} params;
-
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= params.total_chunks) return;
-
-    uint chunks_yz = params.size_y * params.size_z;
-    uint cx = idx / chunks_yz;
-    uint rem_val = idx % chunks_yz;
-    uint cy = rem_val / params.size_z;
-    uint cz = rem_val % params.size_z;
-
-    positions[idx] = vec4(float(cx * 32u), float(cy * 32u), float(cz * 32u), 0.0);
-}
-"
-                }
-}
-
-// ═══════════════════════════════════════════════════════════════
-// ИСПРАВЛЕННЫЙ Meshing shader с корректным AO
-// ═══════════════════════════════════════════════════════════════
-mod mesh_shader {
-    vulkano_shaders::shader! {
-                    ty: "compute",
-                    src: r"
-#version 450
-
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
-
-layout(set = 0, binding = 0) readonly buffer AllChunks {
-    uint all_chunks[];
-};
-
-struct QuadData {
-    uint packed_data;
-    uint chunk_idx;
-};
-
-layout(set = 0, binding = 1) buffer OutputQuads {
-    QuadData output_quads[];
-};
-
-layout(set = 0, binding = 2) buffer GlobalQuadCounter {
-    uint global_quad_count;
-};
-
-layout(set = 0, binding = 3) readonly buffer AllNeighbors {
-    uint all_neighbors[];
-};
-
-layout(push_constant) uniform PushConstants {
-    uint chunk_count;
-    uint max_total_quads;
-} params;
-
-shared uint s_plane[32];
-
-uint packQuad(uint x, uint y, uint z, uint w, uint h, uint face) {
-    return (x & 31u)
-         | ((y & 31u) << 5)
-         | ((z & 31u) << 10)
-         | (((w - 1u) & 31u) << 15)
-         | (((h - 1u) & 31u) << 20)
-         | ((face & 7u) << 25);
-}
-
-uint packChunkAndAO(uint ci, uint a0, uint a1, uint a2, uint a3) {
-    return (ci & 0xFFFFFu)
-         | ((a0 & 3u) << 20)
-         | ((a1 & 3u) << 22)
-         | ((a2 & 3u) << 24)
-         | ((a3 & 3u) << 26);
-}
-
-uint getColumn(uint cb, uint x, uint z) {
-    return all_chunks[cb + x + z * 32u];
-}
-
-uint getNeighbor(uint nb, uint off) {
-    return all_neighbors[nb + off];
-}
-
-uint countTrailingOnes(uint x) {
-    if (x == 0u) return 0u;
-    if (x == 0xFFFFFFFFu) return 32u;
-    int pos = findLSB(~x);
-    return (pos < 0) ? 32u : uint(pos);
-}
-
-bool hasExactStripe(uint bits, uint y, uint h) {
-    if (((bits >> y) & 1u) == 0u) return false;
-    if (y > 0u && ((bits >> (y - 1u)) & 1u) == 1u) return false;
-    return countTrailingOnes(bits >> y) == h;
-}
-
-// ═══════════════════════════════════════════════════════════════
-// ИСПРАВЛЕННАЯ проверка блока с учётом соседей
-// ═══════════════════════════════════════════════════════════════
-bool isSolid(uint cb, uint nb, int x, int y, int z) {
-    bool xNeg = (x < 0);
-    bool xPos = (x > 31);
-    bool yNeg = (y < 0);
-    bool yPos = (y > 31);
-    bool zNeg = (z < 0);
-    bool zPos = (z > 31);
-
-    // Подсчитываем сколько осей выходят за границы
-    int outCount = int(xNeg || xPos) + int(yNeg || yPos) + int(zNeg || zPos);
-
-    // Диагональные случаи (2+ оси за границами):
-    // У нас нет данных о диагональных соседних чанках,
-    // консервативно возвращаем false (нет блока = больше света)
-    // TODO: Для полной корректности нужно расширить neighbor buffer
-    if (outCount >= 2) return false;
-
-    // Y выходит за границы
-    if (yPos) {
-        if (x < 0 || x > 31 || z < 0 || z > 31) return false;
-        uint bits = getNeighbor(nb, 64u + uint(z));
-        return ((bits >> uint(x)) & 1u) != 0u;
-    }
-    if (yNeg) {
-        if (x < 0 || x > 31 || z < 0 || z > 31) return false;
-        uint bits = getNeighbor(nb, 96u + uint(z));
-        return ((bits >> uint(x)) & 1u) != 0u;
-    }
-
-    // X или Z выходит за границы (Y внутри)
-    uint col;
-    if (xNeg) {
-        col = getNeighbor(nb, 32u + uint(z));
-    } else if (xPos) {
-        col = getNeighbor(nb, uint(z));
-    } else if (zNeg) {
-        col = getNeighbor(nb, 160u + uint(x));
-    } else if (zPos) {
-        col = getNeighbor(nb, 128u + uint(x));
-    } else {
-        col = getColumn(cb, uint(x), uint(z));
-    }
-
-    return ((col >> uint(y)) & 1u) != 0u;
-}
-
-// Minecraft AO formula - only darken 3-block junctions
-uint calcAO(bool s1, bool s2, bool corner) {
-    // Only darken when all three blocks meet (true 3-block junction)
-    if (s1 && s2 && corner) return 0u;
-    return 3u;  // Fully lit otherwise (no edge darkening)
-}
-
-
-void computeQuadAO(
-    uint cb, uint nb,
-    uint face, int qx, int qy, int qz, int w, int h,
-    out uint ao0, out uint ao1, out uint ao2, out uint ao3
-) {
-    if (face == 0u) {
-        // ═══ X+ face ═══
-        // Грань на x = qx + 1, spans Z (w) и Y (h)
-        // Углы: (qx+1, qy, qz), (qx+1, qy, qz+w), (qx+1, qy+h, qz), (qx+1, qy+h, qz+w)
-        int px = qx + 1;
-
-        // ao0: угол (-Y, -Z) — corner block (qx, qy, qz)
-        ao0 = calcAO(
-            isSolid(cb, nb, px, qy-1, qz),      // side Y-
-            isSolid(cb, nb, px, qy, qz-1),      // side Z-
-            isSolid(cb, nb, px, qy-1, qz-1)     // corner
-        );
-
-        // ao1: угол (-Y, +Z) — corner block (qx, qy, qz+w-1)
-        // ИСПРАВЛЕНО: side1 использует qz+w-1 (последний блок квада)
-        ao1 = calcAO(
-            isSolid(cb, nb, px, qy-1, qz+w-1),  // side Y- (под последним Z блоком)
-            isSolid(cb, nb, px, qy, qz+w),      // side Z+ (за квадом)
-            isSolid(cb, nb, px, qy-1, qz+w)     // corner
-        );
-
-        // ao2: угол (+Y, -Z) — corner block (qx, qy+h-1, qz)
-        ao2 = calcAO(
-            isSolid(cb, nb, px, qy+h, qz),      // side Y+
-            isSolid(cb, nb, px, qy+h-1, qz-1),  // side Z-
-            isSolid(cb, nb, px, qy+h, qz-1)     // corner
-        );
-
-        // ao3: угол (+Y, +Z) — corner block (qx, qy+h-1, qz+w-1)
-        ao3 = calcAO(
-            isSolid(cb, nb, px, qy+h, qz+w-1),  // side Y+
-            isSolid(cb, nb, px, qy+h-1, qz+w),  // side Z+
-            isSolid(cb, nb, px, qy+h, qz+w)     // corner
-        );
-    }
-    else if (face == 1u) {
-        // ═══ X- face ═══
-        // Грань на x = qx, spans Z (w) и Y (h)
-        int px = qx - 1;
-
-        // ao0: угол (-Y, -Z)
-        ao0 = calcAO(
-            isSolid(cb, nb, px, qy-1, qz),
-            isSolid(cb, nb, px, qy, qz-1),
-            isSolid(cb, nb, px, qy-1, qz-1)
-        );
-
-        // ao1: угол (-Y, +Z) — ИСПРАВЛЕНО
-        ao1 = calcAO(
-            isSolid(cb, nb, px, qy-1, qz+w-1),  // side Y-
-            isSolid(cb, nb, px, qy, qz+w),      // side Z+
-            isSolid(cb, nb, px, qy-1, qz+w)     // corner
-        );
-
-        // ao2: угол (+Y, -Z)
-        ao2 = calcAO(
-            isSolid(cb, nb, px, qy+h, qz),
-            isSolid(cb, nb, px, qy+h-1, qz-1),
-            isSolid(cb, nb, px, qy+h, qz-1)
-        );
-
-        // ao3: угол (+Y, +Z)
-        ao3 = calcAO(
-            isSolid(cb, nb, px, qy+h, qz+w-1),
-            isSolid(cb, nb, px, qy+h-1, qz+w),
-            isSolid(cb, nb, px, qy+h, qz+w)
-        );
-    }
-    else if (face == 2u) {
-        // ═══ Y+ face ═══
-        // Грань на y = qy + 1, spans X (w) и Z (h)
-        int py = qy + 1;
-
-        // ao0: угол (-X, -Z)
-        ao0 = calcAO(
-            isSolid(cb, nb, qx-1, py, qz),
-            isSolid(cb, nb, qx, py, qz-1),
-            isSolid(cb, nb, qx-1, py, qz-1)
-        );
-
-        // ao1: угол (+X, -Z)
-        ao1 = calcAO(
-            isSolid(cb, nb, qx+w, py, qz),
-            isSolid(cb, nb, qx+w-1, py, qz-1),
-            isSolid(cb, nb, qx+w, py, qz-1)
-        );
-
-        // ao2: угол (-X, +Z)
-        ao2 = calcAO(
-            isSolid(cb, nb, qx-1, py, qz+h-1),
-            isSolid(cb, nb, qx, py, qz+h),
-            isSolid(cb, nb, qx-1, py, qz+h)
-        );
-
-        // ao3: угол (+X, +Z)
-        ao3 = calcAO(
-            isSolid(cb, nb, qx+w, py, qz+h-1),
-            isSolid(cb, nb, qx+w-1, py, qz+h),
-            isSolid(cb, nb, qx+w, py, qz+h)
-        );
-    }
-    else if (face == 3u) {
-        // ═══ Y- face ═══
-        // Грань на y = qy, spans X (w) и Z (h)
-        int py = qy - 1;
-
-        // ao0: угол (-X, -Z)
-        ao0 = calcAO(
-            isSolid(cb, nb, qx-1, py, qz),
-            isSolid(cb, nb, qx, py, qz-1),
-            isSolid(cb, nb, qx-1, py, qz-1)
-        );
-
-        // ao1: угол (+X, -Z)
-        ao1 = calcAO(
-            isSolid(cb, nb, qx+w, py, qz),
-            isSolid(cb, nb, qx+w-1, py, qz-1),
-            isSolid(cb, nb, qx+w, py, qz-1)
-        );
-
-        // ao2: угол (-X, +Z)
-        ao2 = calcAO(
-            isSolid(cb, nb, qx-1, py, qz+h-1),
-            isSolid(cb, nb, qx, py, qz+h),
-            isSolid(cb, nb, qx-1, py, qz+h)
-        );
-
-        // ao3: угол (+X, +Z)
-        ao3 = calcAO(
-            isSolid(cb, nb, qx+w, py, qz+h-1),
-            isSolid(cb, nb, qx+w-1, py, qz+h),
-            isSolid(cb, nb, qx+w, py, qz+h)
-        );
-    }
-    else if (face == 4u) {
-        // ═══ Z+ face ═══
-        // Грань на z = qz + 1, spans X (w) и Y (h)
-        int pz = qz + 1;
-
-        // ao0: угол (-X, -Y)
-        ao0 = calcAO(
-            isSolid(cb, nb, qx-1, qy, pz),
-            isSolid(cb, nb, qx, qy-1, pz),
-            isSolid(cb, nb, qx-1, qy-1, pz)
-        );
-
-        // ao1: угол (+X, -Y)
-        ao1 = calcAO(
-            isSolid(cb, nb, qx+w, qy, pz),
-            isSolid(cb, nb, qx+w-1, qy-1, pz),
-            isSolid(cb, nb, qx+w, qy-1, pz)
-        );
-
-        // ao2: угол (-X, +Y)
-        ao2 = calcAO(
-            isSolid(cb, nb, qx-1, qy+h-1, pz),
-            isSolid(cb, nb, qx, qy+h, pz),
-            isSolid(cb, nb, qx-1, qy+h, pz)
-        );
-
-        // ao3: угол (+X, +Y)
-        ao3 = calcAO(
-            isSolid(cb, nb, qx+w, qy+h-1, pz),
-            isSolid(cb, nb, qx+w-1, qy+h, pz),
-            isSolid(cb, nb, qx+w, qy+h, pz)
-        );
-    }
-    else {
-        // ═══ Z- face ═══
-        // Грань на z = qz, spans X (w) и Y (h)
-        int pz = qz - 1;
-
-        // ao0: угол (-X, -Y)
-        ao0 = calcAO(
-            isSolid(cb, nb, qx-1, qy, pz),
-            isSolid(cb, nb, qx, qy-1, pz),
-            isSolid(cb, nb, qx-1, qy-1, pz)
-        );
-
-        // ao1: угол (+X, -Y)
-        ao1 = calcAO(
-            isSolid(cb, nb, qx+w, qy, pz),
-            isSolid(cb, nb, qx+w-1, qy-1, pz),
-            isSolid(cb, nb, qx+w, qy-1, pz)
-        );
-
-        // ao2: угол (-X, +Y)
-        ao2 = calcAO(
-            isSolid(cb, nb, qx-1, qy+h-1, pz),
-            isSolid(cb, nb, qx, qy+h, pz),
-            isSolid(cb, nb, qx-1, qy+h, pz)
-        );
-
-        // ao3: угол (+X, +Y)
-        ao3 = calcAO(
-            isSolid(cb, nb, qx+w, qy+h-1, pz),
-            isSolid(cb, nb, qx+w-1, qy+h, pz),
-            isSolid(cb, nb, qx+w, qy+h, pz)
-        );
-    }
-}
-
-void main() {
-    uint chunk_face_idx = gl_WorkGroupID.x;
-    uint chunk_idx = chunk_face_idx / 6u;
-    uint face = chunk_face_idx % 6u;
-    uint slice_idx = gl_WorkGroupID.y;
-    uint tid = gl_LocalInvocationID.x;
-
-    if (chunk_idx >= params.chunk_count) return;
-
-    uint chunk_base = chunk_idx * 1024u;
-    uint neighbor_base = chunk_idx * 192u;
-
-    uint visible_bits = 0u;
-
-    // Phase 1: Compute visible faces
-    if (face == 0u) {
-        uint col_here = getColumn(chunk_base, slice_idx, tid);
-        uint col_next = (slice_idx < 31u)
-            ? getColumn(chunk_base, slice_idx + 1u, tid)
-            : getNeighbor(neighbor_base, tid);
-        visible_bits = col_here & ~col_next;
-    }
-    else if (face == 1u) {
-        uint col_here = getColumn(chunk_base, slice_idx, tid);
-        uint col_prev = (slice_idx > 0u)
-            ? getColumn(chunk_base, slice_idx - 1u, tid)
-            : getNeighbor(neighbor_base, 32u + tid);
-        visible_bits = col_here & ~col_prev;
-    }
-    else if (face == 2u) {
-        uint col_bits = 0u;
-        for (uint z = 0u; z < 32u; z++) {
-            uint column = getColumn(chunk_base, tid, z);
-            uint here = (column >> slice_idx) & 1u;
-            uint above = (slice_idx < 31u)
-                ? ((column >> (slice_idx + 1u)) & 1u)
-                : ((getNeighbor(neighbor_base, 64u + z) >> tid) & 1u);
-            if (here == 1u && above == 0u) col_bits |= (1u << z);
-        }
-        visible_bits = col_bits;
-    }
-    else if (face == 3u) {
-        uint col_bits = 0u;
-        for (uint z = 0u; z < 32u; z++) {
-            uint column = getColumn(chunk_base, tid, z);
-            uint here = (column >> slice_idx) & 1u;
-            uint below = (slice_idx > 0u)
-                ? ((column >> (slice_idx - 1u)) & 1u)
-                : ((getNeighbor(neighbor_base, 96u + z) >> tid) & 1u);
-            if (here == 1u && below == 0u) col_bits |= (1u << z);
-        }
-        visible_bits = col_bits;
-    }
-    else if (face == 4u) {
-        uint col_here = getColumn(chunk_base, tid, slice_idx);
-        uint col_next = (slice_idx < 31u)
-            ? getColumn(chunk_base, tid, slice_idx + 1u)
-            : getNeighbor(neighbor_base, 128u + tid);
-        visible_bits = col_here & ~col_next;
-    }
-    else {
-        uint col_here = getColumn(chunk_base, tid, slice_idx);
-        uint col_prev = (slice_idx > 0u)
-            ? getColumn(chunk_base, tid, slice_idx - 1u)
-            : getNeighbor(neighbor_base, 160u + tid);
-        visible_bits = col_here & ~col_prev;
-    }
-
-    s_plane[tid] = visible_bits;
-    barrier();
-
-    // Phase 2: Greedy meshing
-    uint bits = s_plane[tid];
-    uint row = tid;
-
-    while (bits != 0u) {
-        int first = findLSB(bits);
-        if (first < 0) break;
-
-        uint y = uint(first);
-        uint h = countTrailingOnes(bits >> y);
-        if (h == 0u) { bits &= ~(1u << y); continue; }
-
-        bool is_left_edge = (row == 0u);
-        if (!is_left_edge) {
-            is_left_edge = !hasExactStripe(s_plane[row - 1u], y, h);
-        }
-
-        if (is_left_edge) {
-            uint w = 1u;
-            while (row + w < 32u) {
-                if (!hasExactStripe(s_plane[row + w], y, h)) break;
-                w++;
-            }
-
-            uint qx, qy, qz;
-            if (face <= 1u)      { qx = slice_idx; qy = y; qz = row; }
-            else if (face <= 3u) { qx = row; qy = slice_idx; qz = y; }
-            else                 { qx = row; qy = y; qz = slice_idx; }
-
-            uint ao0, ao1, ao2, ao3;
-            computeQuadAO(chunk_base, neighbor_base, face,
-                          int(qx), int(qy), int(qz), int(w), int(h),
-                          ao0, ao1, ao2, ao3);
-
-            uint qi = atomicAdd(global_quad_count, 1u);
-            if (qi < params.max_total_quads) {
-                output_quads[qi].packed_data = packQuad(qx, qy, qz, w, h, face);
-                output_quads[qi].chunk_idx = packChunkAndAO(chunk_idx, ao0, ao1, ao2, ao3);
-            }
-        }
-
-        uint hm = (h >= 32u) ? 0xFFFFFFFFu : ((1u << h) - 1u);
-        bits &= ~(hm << y);
-    }
-}
-"
-                }
-}
-
-// ═══════════════════════════════════════════════════════════════
-// GpuPipeline struct
-// ═══════════════════════════════════════════════════════════════
 pub struct GpuPipeline {
     device: Arc<Device>,
     queue: Arc<Queue>,
@@ -907,7 +62,8 @@ impl GpuPipeline {
         memory_allocator: Arc<StandardMemoryAllocator>,
         max_chunks: usize,
     ) -> Self {
-        let max_total_quads = max_chunks * 4096;
+        // ~1500 quads/chunk average, ×2 safety margin
+        let max_total_quads = max_chunks * 3000;
 
         let command_buffer_allocator = Arc::new(StandardCommandBufferAllocator::new(
             device.clone(),
@@ -921,18 +77,18 @@ impl GpuPipeline {
 
         let worldgen_pipeline = Self::create_pipeline(
             device.clone(),
-            worldgen_shader::load(device.clone()).unwrap(),
+            compute_worldgen::load(device.clone()).unwrap(),
         );
         let neighbor_pipeline = Self::create_pipeline(
             device.clone(),
-            neighbor_prep_shader::load(device.clone()).unwrap(),
+            compute_neighbors::load(device.clone()).unwrap(),
         );
         let positions_pipeline = Self::create_pipeline(
             device.clone(),
-            positions_shader::load(device.clone()).unwrap(),
+            compute_positions::load(device.clone()).unwrap(),
         );
         let mesh_pipeline =
-            Self::create_pipeline(device.clone(), mesh_shader::load(device.clone()).unwrap());
+            Self::create_pipeline(device.clone(), compute_mesh::load(device.clone()).unwrap());
 
         let chunks_buffer = Buffer::new_slice(
             memory_allocator.clone(),
@@ -1060,6 +216,16 @@ impl GpuPipeline {
         }
     }
 
+    /// Expose max_total_quads for memory reporting
+    pub fn max_total_quads(&self) -> usize {
+        self.max_total_quads
+    }
+
+    /// Expose max_chunks for memory reporting
+    pub fn max_chunks(&self) -> usize {
+        self.max_chunks
+    }
+
     fn create_pipeline(
         device: Arc<Device>,
         shader: Arc<vulkano::shader::ShaderModule>,
@@ -1123,7 +289,7 @@ impl GpuPipeline {
                 .push_constants(
                     self.worldgen_pipeline.layout().clone(),
                     0,
-                    worldgen_shader::PushConstants {
+                    compute_worldgen::PushConstants {
                         size_x: dims.size_x as u32,
                         size_y: dims.size_y as u32,
                         size_z: dims.size_z as u32,
@@ -1232,7 +398,7 @@ impl GpuPipeline {
                 .push_constants(
                     self.neighbor_pipeline.layout().clone(),
                     0,
-                    neighbor_prep_shader::PushConstants {
+                    compute_neighbors::PushConstants {
                         size_x: dims.size_x as u32,
                         size_y: dims.size_y as u32,
                         size_z: dims.size_z as u32,
@@ -1257,7 +423,7 @@ impl GpuPipeline {
                 .push_constants(
                     self.positions_pipeline.layout().clone(),
                     0,
-                    positions_shader::PushConstants {
+                    compute_positions::PushConstants {
                         size_x: dims.size_x as u32,
                         size_y: dims.size_y as u32,
                         size_z: dims.size_z as u32,
@@ -1285,7 +451,7 @@ impl GpuPipeline {
                 .push_constants(
                     self.mesh_pipeline.layout().clone(),
                     0,
-                    mesh_shader::PushConstants {
+                    compute_mesh::PushConstants {
                         chunk_count: chunk_count as u32,
                         max_total_quads: self.max_total_quads as u32,
                     },
@@ -1361,6 +527,10 @@ impl GpuPipeline {
                 .chunk_positions_buffer
                 .clone()
                 .slice(0..chunk_count as u64),
+            chunks_buffer: self
+                .chunks_buffer
+                .clone()
+                .slice(0..(chunk_count * 1024) as u64),
             total_quads: clamped,
             chunk_count: chunk_count as u32,
         }
@@ -1538,7 +708,7 @@ impl GpuPipeline {
             .push_constants(
                 self.neighbor_pipeline.layout().clone(),
                 0,
-                neighbor_prep_shader::PushConstants {
+                compute_neighbors::PushConstants {
                     size_x: dims.size_x as u32,
                     size_y: dims.size_y as u32,
                     size_z: dims.size_z as u32,
@@ -1562,7 +732,7 @@ impl GpuPipeline {
             .push_constants(
                 self.positions_pipeline.layout().clone(),
                 0,
-                positions_shader::PushConstants {
+                compute_positions::PushConstants {
                     size_x: dims.size_x as u32,
                     size_y: dims.size_y as u32,
                     size_z: dims.size_z as u32,
@@ -1589,7 +759,7 @@ impl GpuPipeline {
             .push_constants(
                 self.mesh_pipeline.layout().clone(),
                 0,
-                mesh_shader::PushConstants {
+                compute_mesh::PushConstants {
                     chunk_count: chunk_count as u32,
                     max_total_quads: self.max_total_quads as u32,
                 },
@@ -1633,6 +803,10 @@ impl GpuPipeline {
                 .chunk_positions_buffer
                 .clone()
                 .slice(0..chunk_count as u64),
+            chunks_buffer: self
+                .chunks_buffer
+                .clone()
+                .slice(0..(chunk_count * 1024) as u64),
             total_quads: clamped,
             chunk_count: chunk_count as u32,
         }
@@ -1718,7 +892,7 @@ impl GpuPipeline {
             .push_constants(
                 self.neighbor_pipeline.layout().clone(),
                 0,
-                neighbor_prep_shader::PushConstants {
+                compute_neighbors::PushConstants {
                     size_x: dims.size_x as u32,
                     size_y: dims.size_y as u32,
                     size_z: dims.size_z as u32,
@@ -1743,7 +917,7 @@ impl GpuPipeline {
             .push_constants(
                 self.positions_pipeline.layout().clone(),
                 0,
-                positions_shader::PushConstants {
+                compute_positions::PushConstants {
                     size_x: dims.size_x as u32,
                     size_y: dims.size_y as u32,
                     size_z: dims.size_z as u32,
@@ -1771,7 +945,7 @@ impl GpuPipeline {
             .push_constants(
                 self.mesh_pipeline.layout().clone(),
                 0,
-                mesh_shader::PushConstants {
+                compute_mesh::PushConstants {
                     chunk_count: chunk_count as u32,
                     max_total_quads: self.max_total_quads as u32,
                 },
@@ -1809,6 +983,10 @@ impl GpuPipeline {
                 .chunk_positions_buffer
                 .clone()
                 .slice(0..chunk_count as u64),
+            chunks_buffer: self
+                .chunks_buffer
+                .clone()
+                .slice(0..(chunk_count * 1024) as u64),
             total_quads: clamped,
             chunk_count: chunk_count as u32,
         }

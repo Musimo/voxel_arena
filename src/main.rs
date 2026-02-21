@@ -1,7 +1,6 @@
-// main.rs
-
 mod animations;
 mod app;
+mod bench;
 mod camera;
 mod chunk;
 mod chunk_renderer;
@@ -38,6 +37,5 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let mut app = App::new(render_distance);
-
     event_loop.run_app(&mut app).unwrap();
 }

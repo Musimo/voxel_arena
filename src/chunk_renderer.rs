@@ -1,8 +1,8 @@
-// chunk_renderer.rs — Рендерер с 1 draw call
+// chunk_renderer.rs — Рендерер с 1 draw call + fragment AO
 
 use std::sync::Arc;
 use vulkano::{
-    buffer::Subbuffer,
+    buffer::{Buffer, BufferCreateInfo, BufferUsage, Subbuffer},
     command_buffer::{
         AutoCommandBufferBuilder, CommandBufferUsage, RenderPassBeginInfo, SubpassBeginInfo,
         SubpassContents, allocator::StandardCommandBufferAllocator,
@@ -13,7 +13,7 @@ use vulkano::{
     device::{Device, Queue},
     format::Format,
     image::view::ImageView,
-    memory::allocator::StandardMemoryAllocator,
+    memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator},
     pipeline::{
         GraphicsPipeline, Pipeline, PipelineBindPoint, PipelineLayout,
         PipelineShaderStageCreateInfo,
@@ -33,7 +33,7 @@ use vulkano::{
     sync::GpuFuture,
 };
 
-use crate::types::{GpuWorldBuffers, QuadData, QuadVertex};
+use crate::types::{GpuWorldBuffers, QuadData, QuadVertex, WorldInfoGpu};
 
 use crate::render_buffers::StaticBuffers;
 use crate::shaders::{fs, vs};
@@ -45,6 +45,7 @@ pub struct ChunkRenderer {
     static_buffers: StaticBuffers,
     command_buffer_allocator: Arc<StandardCommandBufferAllocator>,
     descriptor_set_allocator: Arc<StandardDescriptorSetAllocator>,
+    memory_allocator: Arc<StandardMemoryAllocator>,
 }
 
 impl ChunkRenderer {
@@ -79,7 +80,7 @@ impl ChunkRenderer {
         .unwrap();
 
         let pipeline = Self::create_pipeline(device.clone(), render_pass.clone());
-        let static_buffers = StaticBuffers::new(memory_allocator);
+        let static_buffers = StaticBuffers::new(memory_allocator.clone());
 
         let command_buffer_allocator = Arc::new(StandardCommandBufferAllocator::new(
             device.clone(),
@@ -98,6 +99,7 @@ impl ChunkRenderer {
             static_buffers,
             command_buffer_allocator,
             descriptor_set_allocator,
+            memory_allocator,
         }
     }
 
@@ -139,7 +141,7 @@ impl ChunkRenderer {
                 input_assembly_state: Some(InputAssemblyState::default()),
                 viewport_state: Some(ViewportState::default()),
                 rasterization_state: Some(RasterizationState {
-                    cull_mode: CullMode::None, // Отключен backface culling
+                    cull_mode: CullMode::None,
                     front_face: FrontFace::CounterClockwise,
                     ..Default::default()
                 }),
@@ -169,6 +171,7 @@ impl ChunkRenderer {
         depth_image: Arc<ImageView>,
         mvp_buffer: Subbuffer<vs::MVP_Data>,
         world_buffers: &GpuWorldBuffers,
+        world_info: &WorldInfoGpu,
     ) -> Box<dyn GpuFuture> {
         let dimensions = color_image.image().extent();
 
@@ -181,6 +184,22 @@ impl ChunkRenderer {
         )
         .unwrap();
 
+        // Create world info uniform buffer
+        let world_info_buffer: Subbuffer<WorldInfoGpu> = Buffer::from_data(
+            self.memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::UNIFORM_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            *world_info,
+        )
+        .unwrap();
+
         let layout = self.pipeline.layout().set_layouts().first().unwrap();
         let descriptor_set = DescriptorSet::new(
             self.descriptor_set_allocator.clone(),
@@ -188,6 +207,8 @@ impl ChunkRenderer {
             [
                 WriteDescriptorSet::buffer(0, mvp_buffer),
                 WriteDescriptorSet::buffer(1, world_buffers.chunk_positions_buffer.clone()),
+                WriteDescriptorSet::buffer(2, world_buffers.chunks_buffer.clone()),
+                WriteDescriptorSet::buffer(3, world_info_buffer),
             ],
             [],
         )
@@ -239,21 +260,11 @@ impl ChunkRenderer {
             .bind_index_buffer(self.static_buffers.index_buffer.clone())
             .unwrap();
 
-        // ограничитель количества квадов
         let max_quads = world_buffers.quad_buffer.len() as u32;
         let draw_quads = world_buffers.total_quads.min(max_quads);
 
-        // ═══════════════════════════════════════════════════════════
-        // 1 DRAW CALL НА ВСЮ СЦЕНУ
-        // ═══════════════════════════════════════════════════════════
         unsafe {
-            builder
-                .draw_indexed(
-                    6,          // index_count
-                    draw_quads, // instance_count — было world_buffers.total_quads
-                    0, 0, 0,
-                )
-                .unwrap();
+            builder.draw_indexed(6, draw_quads, 0, 0, 0).unwrap();
         }
         builder.end_render_pass(Default::default()).unwrap();
 

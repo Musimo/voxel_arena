@@ -20,7 +20,7 @@ use vulkano::{
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
-    event::{DeviceEvent, ElementState, KeyEvent, WindowEvent},
+    event::{DeviceEvent, ElementState, KeyEvent, MouseButton, WindowEvent},
     event_loop::ActiveEventLoop,
     keyboard::{KeyCode, PhysicalKey},
     window::{Window, WindowId},
@@ -38,6 +38,7 @@ use crate::chunk_renderer::ChunkRenderer;
 use crate::gpu_pipeline::GpuPipeline;
 use crate::gpu_world_gen::WorldGenParams;
 use crate::shaders::vs;
+use crate::sun::{ShadowMapSystem, Sun, SunGpuData}; // ★ НОВЫЙ ИМПОРТ
 use crate::types::{WorldDimensions, WorldInfoGpu};
 use crate::{animations::WorldAnimation, types::GpuWorldBuffers};
 
@@ -80,6 +81,11 @@ pub struct App {
 
     bench: BenchmarkSystem,
     ao_enabled: bool,
+
+    // ★ НОВЫЕ ПОЛЯ
+    sun: Sun,
+    shadow_system: Option<ShadowMapSystem>,
+    shadows_enabled: bool,
 }
 
 impl App {
@@ -107,6 +113,11 @@ impl App {
             city_animation: None,
             bench: BenchmarkSystem::new(),
             ao_enabled: true,
+
+            // ★ НОВЫЕ ИНИЦИАЛИЗАЦИИ
+            sun: Sun::new(),
+            shadow_system: None,
+            shadows_enabled: true,
         }
     }
 
@@ -246,6 +257,7 @@ impl App {
             max_chunks.max(100_000),
         ));
 
+        // ★ Сохраняем VulkanContext СНАЧАЛА
         self.vulkan = Some(VulkanContext {
             device,
             queue,
@@ -258,6 +270,14 @@ impl App {
         });
 
         self.window = Some(window);
+
+        // ★ Теперь создаём shadow system из сохранённого контекста
+        let vulkan = self.vulkan.as_ref().unwrap();
+        self.shadow_system = Some(ShadowMapSystem::new(
+            vulkan.device.clone(),
+            vulkan.queue.clone(),
+            vulkan.memory_allocator.clone(),
+        ));
     }
 
     fn generate_world(&mut self) {
@@ -278,7 +298,6 @@ impl App {
 
         let vulkan = self.vulkan.as_ref().unwrap();
 
-        // Allocate for actual size + 20% headroom, minimum 64
         let max_chunks = ((chunk_count as f64 * 1.2) as usize).max(64);
 
         self.gpu_pipeline = Some(GpuPipeline::new(
@@ -291,7 +310,6 @@ impl App {
         let pipeline = self.gpu_pipeline.as_ref().unwrap();
         let buffers = pipeline.generate_and_mesh(&dims, &self.gen_params);
 
-        // Record with actual allocation sizes
         let max_quads = pipeline.max_total_quads();
         self.bench.record_memory(
             chunk_count,
@@ -476,6 +494,44 @@ impl App {
                 self.world_info.ao_enabled = if self.ao_enabled { 1 } else { 0 };
                 println!("💡 AO: {}", if self.ao_enabled { "ON" } else { "OFF" });
             }
+
+            // ★ УПРАВЛЕНИЕ СОЛНЦЕМ
+            KeyCode::F7 if pressed => {
+                self.sun.speed_multiplier *= 2.0;
+                println!(
+                    "☀️  Sun speed: {:.2}× (elevation: {:.0}°)",
+                    self.sun.speed_multiplier,
+                    self.sun.elevation.to_degrees()
+                );
+            }
+            KeyCode::F8 if pressed => {
+                self.sun.speed_multiplier = (self.sun.speed_multiplier * 0.5).max(0.0);
+                println!("☀️  Sun speed: {:.2}×", self.sun.speed_multiplier);
+            }
+            KeyCode::F9 if pressed => {
+                self.sun.paused = !self.sun.paused;
+                println!(
+                    "☀️  Sun {}",
+                    if self.sun.paused { "PAUSED" } else { "MOVING" }
+                );
+            }
+            KeyCode::F10 if pressed => {
+                self.sun.elevation =
+                    (self.sun.elevation + 0.1).min(std::f32::consts::FRAC_PI_2 - 0.01);
+                println!("☀️  Elevation: {:.0}°", self.sun.elevation.to_degrees());
+            }
+            KeyCode::F11 if pressed => {
+                self.sun.elevation = (self.sun.elevation - 0.1).max(0.05);
+                println!("☀️  Elevation: {:.0}°", self.sun.elevation.to_degrees());
+            }
+            KeyCode::F12 if pressed => {
+                self.shadows_enabled = !self.shadows_enabled;
+                println!(
+                    "🌑 Shadows: {}",
+                    if self.shadows_enabled { "ON" } else { "OFF" }
+                );
+            }
+
             _ => {}
         }
     }
@@ -484,7 +540,7 @@ impl App {
         if let Some(window) = &self.window {
             self.cursor_captured = true;
             window.set_cursor_visible(false);
-            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::Confined);
+            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::Locked);
         }
     }
 
@@ -542,9 +598,17 @@ impl App {
             None => return,
         };
 
+        let shadow_system = match &self.shadow_system {
+            Some(s) => s,
+            None => return,
+        };
+
+        // GPU Wait
+        self.bench.begin_phase();
         if let Some(mut future) = self.previous_frame_end.take() {
             future.cleanup_finished();
         }
+        self.bench.end_phase_gpu_wait();
 
         if self.recreate_swapchain {
             self.recreate_swapchain();
@@ -563,6 +627,11 @@ impl App {
 
         if suboptimal {
             self.recreate_swapchain = true;
+        }
+
+        let mut sun_data = self.sun.gpu_data(self.camera.position);
+        if !self.shadows_enabled {
+            sun_data.shadow_strength = 0.0;
         }
 
         let mvp_data = vs::MVP_Data {
@@ -592,6 +661,24 @@ impl App {
         )
         .unwrap();
 
+        // ★ Shadow pass — отдельный submit + fence для замера GPU времени
+        self.bench.begin_phase();
+        if self.shadows_enabled {
+            let shadow_future = shadow_system.render_shadow_map(
+                sync::now(vulkan.device.clone()).boxed(),
+                world_buffers,
+                &sun_data,
+                vulkan.renderer.static_buffers.vertex_buffer.clone(),
+                vulkan.renderer.static_buffers.index_buffer.clone(),
+            );
+            let shadow_fence = shadow_future.then_signal_fence_and_flush().unwrap();
+            shadow_fence.wait(None).unwrap();
+        }
+        self.bench.end_phase_shadow();
+
+        // ★ Main render + present — в одной цепочке с acquire
+        self.bench.begin_phase();
+
         let future = sync::now(vulkan.device.clone())
             .join(acquire_future)
             .boxed();
@@ -603,8 +690,14 @@ impl App {
             mvp_buffer,
             world_buffers,
             &self.world_info,
+            &sun_data,
+            shadow_system,
         );
 
+        self.bench.end_phase_render();
+
+        // Present
+        self.bench.begin_phase();
         let present_future = after_render
             .then_swapchain_present(
                 vulkan.queue.clone(),
@@ -625,8 +718,9 @@ impl App {
                 self.previous_frame_end = Some(sync::now(vulkan.device.clone()).boxed());
             }
         }
+        self.bench.end_phase_present();
 
-        // Update title
+        // Title
         if let Some(dims) = &self.world_dims {
             if let Some(window) = &self.window {
                 let title = self.bench.title_string(
@@ -675,6 +769,11 @@ impl ApplicationHandler for App {
         println!("     1/2/3/4/0         - Animations");
         println!("     F1-F5             - World params");
         println!("     F6                - Toggle AO");
+        // ★ НОВЫЕ КОНТРОЛЫ
+        println!("     F7/F8             - Sun speed ±");
+        println!("     F9                - Pause sun");
+        println!("     F10/F11           - Sun elevation ±");
+        println!("     F12               - Toggle shadows");
         println!("═══════════════════════════════════════════════════════════════");
     }
 
@@ -695,14 +794,8 @@ impl ApplicationHandler for App {
                 self.handle_keyboard(key, state == ElementState::Pressed);
             }
 
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: winit::event::MouseButton::Left,
-                ..
-            } => {
-                if !self.cursor_captured {
-                    self.capture_cursor();
-                }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                self.capture_cursor();
             }
 
             WindowEvent::RedrawRequested => {
@@ -712,7 +805,14 @@ impl ApplicationHandler for App {
                 let delta_time = now.duration_since(self.last_frame_time).as_secs_f32();
                 self.last_frame_time = now;
 
+                // ★ Phase: Sun + Camera
+                self.bench.begin_phase();
                 self.camera.update(delta_time);
+                self.sun.update(delta_time);
+                self.bench.end_phase_sun();
+
+                // ★ Phase: Animation
+                self.bench.begin_phase();
 
                 // GPU City Animation
                 if let (Some(city), Some(pipeline), Some(dims)) = (
@@ -722,7 +822,6 @@ impl ApplicationHandler for App {
                 ) {
                     self.animation_time += delta_time;
                     let time = self.animation_time;
-
                     let chunks_buf = pipeline.chunks_buffer().clone();
                     if city.update_gpu(&chunks_buf, dims, time) {
                         let buffers = pipeline.mesh_from_gpu_buffer(dims);
@@ -739,11 +838,9 @@ impl ApplicationHandler for App {
                     {
                         self.animation_time += delta_time;
                         let anim_time = self.animation_time;
-
                         if anim.update(chunks, dims, anim_time, delta_time) {
                             needs_remesh = true;
                         }
-
                         if self.auto_camera {
                             new_camera_pos = anim.camera_position(anim_time);
                         }
@@ -752,13 +849,16 @@ impl ApplicationHandler for App {
                     if needs_remesh {
                         self.remesh_chunks();
                     }
-
                     if let Some(pos) = new_camera_pos {
                         self.camera.position = pos;
                     }
                 }
 
+                self.bench.end_phase_animation();
+
+                // ★ Render (shadow + main + present замеряются внутри)
                 self.render();
+
                 self.bench.end_frame();
             }
 

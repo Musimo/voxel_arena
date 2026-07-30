@@ -1,5 +1,6 @@
 // bench.rs — Performance monitoring system
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vulkano::device::Device;
@@ -26,7 +27,6 @@ pub struct GenerationStats {
 
 #[derive(Clone, Debug)]
 pub struct MemoryStats {
-    // Tracked allocations (what we know about)
     pub chunks_vram_mb: f64,
     pub neighbors_vram_mb: f64,
     pub quads_vram_mb: f64,
@@ -34,7 +34,6 @@ pub struct MemoryStats {
     pub tracked_vram_mb: f64,
     pub cpu_chunks_mb: f64,
 
-    // Allocated buffer sizes (including over-allocation)
     pub chunks_allocated_mb: f64,
     pub neighbors_allocated_mb: f64,
     pub quads_allocated_mb: f64,
@@ -43,7 +42,6 @@ pub struct MemoryStats {
     pub staging_allocated_mb: f64,
     pub total_allocated_mb: f64,
 
-    // Vulkan heap info
     pub heaps: Vec<HeapInfo>,
 }
 
@@ -52,6 +50,17 @@ pub struct HeapInfo {
     pub index: usize,
     pub size_mb: f64,
     pub flags: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FrameTimings {
+    pub gpu_wait_ms: f64, // NEW: время ожидания GPU
+    pub sun_update_ms: f64,
+    pub animation_ms: f64,
+    pub shadow_submit_ms: f64, // переименовано: CPU время записи команд
+    pub render_submit_ms: f64, // переименовано
+    pub present_ms: f64,
+    pub total_cpu_ms: f64,
 }
 
 pub struct BenchmarkSystem {
@@ -72,6 +81,13 @@ pub struct BenchmarkSystem {
     buffer_sizes: BufferSizes,
 
     max_history: usize,
+
+    // Phase timings
+    phase_timer: Instant,
+    current_timings: FrameTimings,
+    timing_history: VecDeque<FrameTimings>,
+    timing_print_timer: Instant,
+    timing_print_interval: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -113,6 +129,12 @@ impl BenchmarkSystem {
             last_mem_stats: None,
             buffer_sizes: BufferSizes::default(),
             max_history: 120,
+
+            phase_timer: Instant::now(),
+            current_timings: FrameTimings::default(),
+            timing_history: VecDeque::with_capacity(120),
+            timing_print_timer: Instant::now(),
+            timing_print_interval: 3.0,
         }
     }
 
@@ -122,13 +144,21 @@ impl BenchmarkSystem {
 
     pub fn begin_frame(&mut self) {
         self.frame_start = Instant::now();
+        self.current_timings = FrameTimings::default();
     }
 
     pub fn end_frame(&mut self) {
         let frame_time = self.frame_start.elapsed();
+        self.current_timings.total_cpu_ms = frame_time.as_secs_f64() * 1000.0;
+
         self.frame_times.push(frame_time);
         if self.frame_times.len() > self.max_history {
             self.frame_times.remove(0);
+        }
+
+        self.timing_history.push_back(self.current_timings.clone());
+        if self.timing_history.len() > self.max_history {
+            self.timing_history.pop_front();
         }
 
         self.frame_count += 1;
@@ -137,6 +167,114 @@ impl BenchmarkSystem {
             self.frame_count = 0;
             self.fps_timer = Instant::now();
         }
+
+        // Периодический вывод таймингов
+        if self.timing_print_timer.elapsed().as_secs_f32() >= self.timing_print_interval {
+            self.print_phase_timings();
+            self.timing_print_timer = Instant::now();
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // Phase timing — вызывать из app.rs
+    // ═══════════════════════════════════════════════════════════
+
+    pub fn end_phase_gpu_wait(&mut self) {
+        self.current_timings.gpu_wait_ms = self.phase_timer.elapsed().as_secs_f64() * 1000.0;
+        self.phase_timer = Instant::now();
+    }
+
+    pub fn end_phase_shadow(&mut self) {
+        self.current_timings.shadow_submit_ms = self.phase_timer.elapsed().as_secs_f64() * 1000.0;
+        self.phase_timer = Instant::now();
+    }
+
+    pub fn end_phase_render(&mut self) {
+        self.current_timings.render_submit_ms = self.phase_timer.elapsed().as_secs_f64() * 1000.0;
+        self.phase_timer = Instant::now();
+    }
+
+    pub fn begin_phase(&mut self) {
+        self.phase_timer = Instant::now();
+    }
+
+    pub fn end_phase_sun(&mut self) {
+        self.current_timings.sun_update_ms = self.phase_timer.elapsed().as_secs_f64() * 1000.0;
+        self.phase_timer = Instant::now();
+    }
+
+    pub fn end_phase_animation(&mut self) {
+        self.current_timings.animation_ms = self.phase_timer.elapsed().as_secs_f64() * 1000.0;
+        self.phase_timer = Instant::now();
+    }
+
+    pub fn end_phase_present(&mut self) {
+        self.current_timings.present_ms = self.phase_timer.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    fn avg_timings(&self) -> FrameTimings {
+        if self.timing_history.is_empty() {
+            return FrameTimings::default();
+        }
+        let n = self.timing_history.len() as f64;
+        let mut avg = FrameTimings::default();
+        for t in &self.timing_history {
+            avg.gpu_wait_ms += t.gpu_wait_ms;
+            avg.sun_update_ms += t.sun_update_ms;
+            avg.animation_ms += t.animation_ms;
+            avg.shadow_submit_ms += t.shadow_submit_ms;
+            avg.render_submit_ms += t.render_submit_ms;
+            avg.present_ms += t.present_ms;
+            avg.total_cpu_ms += t.total_cpu_ms;
+        }
+        avg.gpu_wait_ms /= n;
+        avg.sun_update_ms /= n;
+        avg.animation_ms /= n;
+        avg.shadow_submit_ms /= n;
+        avg.render_submit_ms /= n;
+        avg.present_ms /= n;
+        avg.total_cpu_ms /= n;
+        avg
+    }
+
+    fn print_phase_timings(&self) {
+        let avg = self.avg_timings();
+        let total = avg.total_cpu_ms.max(0.001);
+
+        println!();
+        println!(
+            "⏱️  Frame breakdown (avg {:.1}ms = {} FPS):",
+            total, self.current_fps
+        );
+        println!(
+            "   GPU wait:  {:>6.2}ms ({:>4.1}%)",
+            avg.gpu_wait_ms,
+            avg.gpu_wait_ms / total * 100.0
+        );
+        println!(
+            "   Shadow:    {:>6.2}ms ({:>4.1}%)  ← GPU shadow pass",
+            avg.shadow_submit_ms,
+            avg.shadow_submit_ms / total * 100.0
+        );
+        println!(
+            "   Render:    {:>6.2}ms ({:>4.1}%)  ← GPU main pass",
+            avg.render_submit_ms,
+            avg.render_submit_ms / total * 100.0
+        );
+        println!(
+            "   Present:   {:>6.2}ms ({:>4.1}%)",
+            avg.present_ms,
+            avg.present_ms / total * 100.0
+        );
+        if avg.animation_ms > 0.01 {
+            println!(
+                "   Animation: {:>6.2}ms ({:>4.1}%)",
+                avg.animation_ms,
+                avg.animation_ms / total * 100.0
+            );
+        }
+        println!("   ─────────────────────────");
+        println!("   Total:     {:>6.2}ms", total);
     }
 
     pub fn fps(&self) -> u32 {
@@ -209,7 +347,7 @@ impl BenchmarkSystem {
     }
 
     // ═══════════════════════════════════════════════════════════
-    // Real buffer tracking
+    // Buffer tracking
     // ═══════════════════════════════════════════════════════════
 
     pub fn record_buffer_sizes(
@@ -220,23 +358,18 @@ impl BenchmarkSystem {
         swapchain_image_count: usize,
     ) {
         self.buffer_sizes = BufferSizes {
-            // GPU buffers (actual allocated sizes)
             chunks_bytes: (max_chunks * 1024 * 4) as u64,
             neighbors_bytes: (max_chunks * 192 * 4) as u64,
-            quads_bytes: (max_total_quads * 8) as u64, // QuadData = 2 × u32
-            positions_bytes: (max_chunks * 16) as u64, // vec4
+            quads_bytes: (max_total_quads * 8) as u64,
+            positions_bytes: (max_chunks * 16) as u64,
             counter_bytes: 4,
-
-            // Readback buffers (host-visible)
             chunks_readback_bytes: (max_chunks * 1024 * 4) as u64,
             counter_readback_bytes: 4,
-
-            // Swapchain + depth
             swapchain_bytes: (swapchain_extent[0] as u64)
                 * (swapchain_extent[1] as u64)
-                * 4  // RGBA8
+                * 4
                 * swapchain_image_count as u64,
-            depth_bytes: (swapchain_extent[0] as u64) * (swapchain_extent[1] as u64) * 4, // D32
+            depth_bytes: (swapchain_extent[0] as u64) * (swapchain_extent[1] as u64) * 4,
         };
     }
 
@@ -248,18 +381,16 @@ impl BenchmarkSystem {
         max_chunks: usize,
         max_total_quads: usize,
     ) {
-        // Actually used data
         let chunks_used = chunk_count * 1024 * 4;
         let neighbors_used = chunk_count * 192 * 4;
         let quads_used = quad_count as usize * 8;
         let positions_used = chunk_count * 16;
 
-        // Allocated sizes
         let chunks_alloc = max_chunks * 1024 * 4;
         let neighbors_alloc = max_chunks * 192 * 4;
         let quads_alloc = max_total_quads * 8;
         let positions_alloc = max_chunks * 16;
-        let readback_alloc = max_chunks * 1024 * 4 + 4; // chunks_readback + counter_readback
+        let readback_alloc = max_chunks * 1024 * 4 + 4;
 
         let cpu_bytes = if cpu_chunks { chunks_used } else { 0 };
 
@@ -285,7 +416,7 @@ impl BenchmarkSystem {
             quads_allocated_mb: bytes_to_mb(quads_alloc),
             positions_allocated_mb: bytes_to_mb(positions_alloc),
             readback_allocated_mb: bytes_to_mb(readback_alloc),
-            staging_allocated_mb: 0.0, // transient
+            staging_allocated_mb: 0.0,
             total_allocated_mb: bytes_to_mb(allocated_total),
 
             heaps: Vec::new(),
@@ -320,7 +451,7 @@ impl BenchmarkSystem {
     }
 
     // ═══════════════════════════════════════════════════════════
-    // Process memory (RAM from OS)
+    // Process memory
     // ═══════════════════════════════════════════════════════════
 
     pub fn process_memory_mb() -> f64 {
@@ -403,6 +534,45 @@ impl BenchmarkSystem {
         println!("     Worst frame:  {:.2} ms", self.worst_frame_time_ms());
         println!("     P99 frame:    {:.2} ms", self.p99_frame_time_ms());
 
+        let avg = self.avg_timings();
+        if avg.total_cpu_ms > 0.01 {
+            let total = avg.total_cpu_ms.max(0.001);
+            println!();
+            println!("  ⏱️  Frame Breakdown (avg):");
+            println!(
+                "     GPU wait:     {:>6.2} ms ({:>4.1}%)  ← actual GPU time",
+                avg.gpu_wait_ms,
+                avg.gpu_wait_ms / total * 100.0
+            );
+            println!(
+                "     Sun:          {:>6.2} ms ({:>4.1}%)",
+                avg.sun_update_ms,
+                avg.sun_update_ms / total * 100.0
+            );
+            if avg.animation_ms > 0.01 {
+                println!(
+                    "     Animation:    {:>6.2} ms ({:>4.1}%)",
+                    avg.animation_ms,
+                    avg.animation_ms / total * 100.0
+                );
+            }
+            println!(
+                "     Shadow CB:    {:>6.2} ms ({:>4.1}%)",
+                avg.shadow_submit_ms,
+                avg.shadow_submit_ms / total * 100.0
+            );
+            println!(
+                "     Render CB:    {:>6.2} ms ({:>4.1}%)",
+                avg.render_submit_ms,
+                avg.render_submit_ms / total * 100.0
+            );
+            println!(
+                "     Present:      {:>6.2} ms ({:>4.1}%)",
+                avg.present_ms,
+                avg.present_ms / total * 100.0
+            );
+        }
+
         // Generation
         if let Some(ref stats) = self.last_gen_stats {
             println!();
@@ -474,7 +644,6 @@ impl BenchmarkSystem {
                 println!("     CPU chunks:   {:>8.2} MB (RAM)", mem.cpu_chunks_mb);
             }
 
-            // Vulkan heaps
             if !mem.heaps.is_empty() {
                 println!();
                 println!("  🏔️  Vulkan Memory Heaps:");
@@ -487,7 +656,6 @@ impl BenchmarkSystem {
             }
         }
 
-        // Process memory
         if process_ram > 0.0 {
             println!();
             println!("  🖥️  Process Memory (OS):");
@@ -509,10 +677,14 @@ impl BenchmarkSystem {
             .map(|m| m.total_allocated_mb)
             .unwrap_or(0.0);
 
+        let avg = self.avg_timings();
+
         format!(
-            "FPS: {} ({:.1}ms) | Pos: ({:.0},{:.0},{:.0}) | {}x{}x{}={} | VRAM: {:.0}MB | RAM: {:.0}MB",
+            "FPS:{} ({:.1}ms) Shd:{:.1}ms Rnd:{:.1}ms | ({:.0},{:.0},{:.0}) | {}x{}x{}={} | {:.0}MB",
             self.current_fps,
             self.avg_frame_time_ms(),
+            avg.shadow_submit_ms,
+            avg.render_submit_ms,
             pos[0],
             pos[1],
             pos[2],
@@ -521,7 +693,6 @@ impl BenchmarkSystem {
             dims.size_z,
             chunk_count,
             vram,
-            Self::process_memory_mb(),
         )
     }
 }

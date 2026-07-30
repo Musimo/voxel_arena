@@ -12,6 +12,13 @@ pub mod fs {
     }
 }
 
+pub mod shadow_vs {
+    vulkano_shaders::shader! {
+        ty: "vertex",
+        path: "src/shaders/shadow_vertex.glsl",
+    }
+}
+
 pub mod compute_mesh {
     vulkano_shaders::shader! {
         ty: "compute",

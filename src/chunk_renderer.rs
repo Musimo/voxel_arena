@@ -1,4 +1,4 @@
-// chunk_renderer.rs — Рендерер с 1 draw call + fragment AO
+// chunk_renderer.rs — Рендерер с shadow map поддержкой
 
 use std::sync::Arc;
 use vulkano::{
@@ -12,7 +12,7 @@ use vulkano::{
     },
     device::{Device, Queue},
     format::Format,
-    image::view::ImageView,
+    image::{sampler::Sampler, view::ImageView},
     memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator},
     pipeline::{
         GraphicsPipeline, Pipeline, PipelineBindPoint, PipelineLayout,
@@ -33,16 +33,18 @@ use vulkano::{
     sync::GpuFuture,
 };
 
-use crate::types::{GpuWorldBuffers, QuadData, QuadVertex, WorldInfoGpu};
+use vulkano::pipeline::graphics::rasterization::DepthBiasState;
 
-use crate::render_buffers::StaticBuffers;
 use crate::shaders::{fs, vs};
+use crate::sun::{ShadowMapSystem, SunGpuData};
+use crate::types::{GpuWorldBuffers, QuadData, QuadVertex, WorldInfoGpu};
+use crate::{render_buffers::StaticBuffers, shaders::shadow_vs};
 
 pub struct ChunkRenderer {
     queue: Arc<Queue>,
     render_pass: Arc<RenderPass>,
     pipeline: Arc<GraphicsPipeline>,
-    static_buffers: StaticBuffers,
+    pub static_buffers: StaticBuffers,
     command_buffer_allocator: Arc<StandardCommandBufferAllocator>,
     descriptor_set_allocator: Arc<StandardDescriptorSetAllocator>,
     memory_allocator: Arc<StandardMemoryAllocator>,
@@ -122,11 +124,83 @@ impl ChunkRenderer {
             PipelineShaderStageCreateInfo::new(fs),
         ];
 
-        let layout = PipelineLayout::new(
+        use vulkano::descriptor_set::layout::{
+            DescriptorSetLayout, DescriptorSetLayoutBinding, DescriptorSetLayoutCreateInfo,
+            DescriptorType,
+        };
+        use vulkano::shader::ShaderStages;
+
+        let set_layout = DescriptorSetLayout::new(
             device.clone(),
-            PipelineDescriptorSetLayoutCreateInfo::from_stages(&stages)
-                .into_pipeline_layout_create_info(device.clone())
-                .unwrap(),
+            DescriptorSetLayoutCreateInfo {
+                bindings: [
+                    (
+                        0,
+                        DescriptorSetLayoutBinding {
+                            stages: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                            ..DescriptorSetLayoutBinding::descriptor_type(
+                                DescriptorType::UniformBuffer,
+                            )
+                        },
+                    ),
+                    (
+                        1,
+                        DescriptorSetLayoutBinding {
+                            stages: ShaderStages::VERTEX,
+                            ..DescriptorSetLayoutBinding::descriptor_type(
+                                DescriptorType::StorageBuffer,
+                            )
+                        },
+                    ),
+                    (
+                        2,
+                        DescriptorSetLayoutBinding {
+                            stages: ShaderStages::FRAGMENT,
+                            ..DescriptorSetLayoutBinding::descriptor_type(
+                                DescriptorType::StorageBuffer,
+                            )
+                        },
+                    ),
+                    (
+                        3,
+                        DescriptorSetLayoutBinding {
+                            stages: ShaderStages::FRAGMENT,
+                            ..DescriptorSetLayoutBinding::descriptor_type(
+                                DescriptorType::UniformBuffer,
+                            )
+                        },
+                    ),
+                    (
+                        4,
+                        DescriptorSetLayoutBinding {
+                            stages: ShaderStages::FRAGMENT,
+                            ..DescriptorSetLayoutBinding::descriptor_type(
+                                DescriptorType::UniformBuffer,
+                            )
+                        },
+                    ),
+                    (
+                        5,
+                        DescriptorSetLayoutBinding {
+                            stages: ShaderStages::FRAGMENT,
+                            ..DescriptorSetLayoutBinding::descriptor_type(
+                                DescriptorType::CombinedImageSampler,
+                            )
+                        },
+                    ),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let pipeline_layout = PipelineLayout::new(
+            device.clone(),
+            vulkano::pipeline::layout::PipelineLayoutCreateInfo {
+                set_layouts: vec![set_layout],
+                ..Default::default()
+            },
         )
         .unwrap();
 
@@ -158,7 +232,7 @@ impl ChunkRenderer {
                     .into_iter()
                     .collect(),
                 subpass: Some(subpass.into()),
-                ..GraphicsPipelineCreateInfo::layout(layout)
+                ..GraphicsPipelineCreateInfo::layout(pipeline_layout)
             },
         )
         .unwrap()
@@ -172,6 +246,8 @@ impl ChunkRenderer {
         mvp_buffer: Subbuffer<vs::MVP_Data>,
         world_buffers: &GpuWorldBuffers,
         world_info: &WorldInfoGpu,
+        sun_data: &SunGpuData,
+        shadow_system: &ShadowMapSystem,
     ) -> Box<dyn GpuFuture> {
         let dimensions = color_image.image().extent();
 
@@ -184,7 +260,7 @@ impl ChunkRenderer {
         )
         .unwrap();
 
-        // Create world info uniform buffer
+        // World info uniform
         let world_info_buffer: Subbuffer<WorldInfoGpu> = Buffer::from_data(
             self.memory_allocator.clone(),
             BufferCreateInfo {
@@ -200,6 +276,22 @@ impl ChunkRenderer {
         )
         .unwrap();
 
+        // Sun data uniform
+        let sun_buffer: Subbuffer<SunGpuData> = Buffer::from_data(
+            self.memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::UNIFORM_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            *sun_data,
+        )
+        .unwrap();
+
         let layout = self.pipeline.layout().set_layouts().first().unwrap();
         let descriptor_set = DescriptorSet::new(
             self.descriptor_set_allocator.clone(),
@@ -209,6 +301,12 @@ impl ChunkRenderer {
                 WriteDescriptorSet::buffer(1, world_buffers.chunk_positions_buffer.clone()),
                 WriteDescriptorSet::buffer(2, world_buffers.chunks_buffer.clone()),
                 WriteDescriptorSet::buffer(3, world_info_buffer),
+                WriteDescriptorSet::buffer(4, sun_buffer),
+                WriteDescriptorSet::image_view_sampler(
+                    5,
+                    shadow_system.shadow_image_view.clone(),
+                    shadow_system.sampler.clone(),
+                ),
             ],
             [],
         )
@@ -221,10 +319,16 @@ impl ChunkRenderer {
         )
         .unwrap();
 
+        // Цвет неба меняется в зависимости от солнца
+        let sky_intensity = sun_data.sun_intensity;
+        let sky_r = 0.15 + 0.45 * sky_intensity;
+        let sky_g = 0.15 + 0.55 * sky_intensity;
+        let sky_b = 0.3 + 0.7 * sky_intensity;
+
         builder
             .begin_render_pass(
                 RenderPassBeginInfo {
-                    clear_values: vec![Some([0.6, 0.7, 1.0, 1.0].into()), Some(1.0.into())],
+                    clear_values: vec![Some([sky_r, sky_g, sky_b, 1.0].into()), Some(1.0.into())],
                     ..RenderPassBeginInfo::framebuffer(framebuffer)
                 },
                 SubpassBeginInfo {

@@ -1,0 +1,55 @@
+#version 450
+
+layout(location = 0) in vec3 position;
+layout(location = 1) in uint packed_data;
+layout(location = 2) in uint chunk_idx_ao;
+
+layout(set = 0, binding = 0) uniform LightMVP {
+    mat4 light_space_matrix;
+} light;
+
+layout(std430, set = 0, binding = 1) readonly buffer ChunkPositions {
+    vec4 chunk_positions[];
+};
+
+vec3 unpackPosition(uint data) {
+    return vec3(
+        float(data & 31u),
+        float((data >> 5) & 31u),
+        float((data >> 10) & 31u)
+    );
+}
+
+uint unpackWidth(uint data) {
+    return ((data >> 15) & 31u) + 1u;
+}
+uint unpackHeight(uint data) {
+    return ((data >> 20) & 31u) + 1u;
+}
+uint unpackFace(uint data) {
+    return (data >> 25) & 7u;
+}
+
+void main() {
+    uint chunk_idx = chunk_idx_ao & 0xFFFFFu;
+    vec3 chunk_pos = chunk_positions[chunk_idx].xyz;
+
+    vec3 quad_pos = unpackPosition(packed_data);
+    float w = float(unpackWidth(packed_data));
+    float h = float(unpackHeight(packed_data));
+    uint face = unpackFace(packed_data);
+
+    float a = position.x;
+    float b = position.z;
+
+    vec3 v;
+    if (face == 0u) v = vec3(1.0, b * h, a * w);
+    else if (face == 1u) v = vec3(0.0, b * h, a * w);
+    else if (face == 2u) v = vec3(a * w, 1.0, b * h);
+    else if (face == 3u) v = vec3(a * w, 0.0, b * h);
+    else if (face == 4u) v = vec3(a * w, b * h, 1.0);
+    else v = vec3(a * w, b * h, 0.0);
+
+    vec3 world_pos = chunk_pos + quad_pos + v;
+    gl_Position = light.light_space_matrix * vec4(world_pos, 1.0);
+}

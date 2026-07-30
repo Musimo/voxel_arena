@@ -4,12 +4,11 @@ mod bench;
 mod camera;
 mod chunk;
 mod chunk_renderer;
-mod gpu_batch_mesher;
 mod gpu_pipeline;
 mod gpu_world_gen;
 mod render_buffers;
 mod shaders;
-mod simplex_noise;
+mod sun;
 mod types;
 
 use crate::app::App;

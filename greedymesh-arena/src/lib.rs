@@ -11,6 +11,7 @@ pub mod meshers;
 pub mod race;
 pub mod render_buffers;
 pub mod shaders;
+pub mod sparse_voxel;
 pub mod sun;
 pub mod types;
 pub mod verifier;

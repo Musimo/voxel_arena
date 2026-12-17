@@ -25,15 +25,15 @@ USAGE:
     <bin> compare <FILE.json>... [OPT] Merge & compare saved JSON benchmark reports
     <bin> list                         List all registered mesher modules
 
-LIVE MEGA-WORLD OPTIONS (unthrottled real-time full-world remesh every frame!):
+LIVE OCEAN WAVES OPTIONS (unthrottled real-time full-world remesh every frame!):
     --mesher <id>         Starting mesher id (Tab/M switches live at any time!)
     --rd <N>              XZ size in chunks (default: 192 => 192x2x192 = 73,728 ch = 2.42B voxels)
     --height <N>          Y height in chunks (default: 2)
-    --pattern <name>      ocean | city | gyroid (default: ocean)
+    --pattern <name>      ocean (default: ocean)
 
-3D MODEL VOXELIZER OPTIONS (animated polygonal 3D mesh voxelized & greedy-meshed every frame!):
+SPACE LUNAR VOXELIZER OPTIONS (animated space lunar scenes voxelized & greedy-meshed every frame!):
     --mesher <id>         Starting mesher id (Tab/M switches live at any time!)
-    --model <name>        knot | ship | mech | morph | moon | collision (default: knot)
+    --model <name>        moon | collision | sandbox (default: moon)
     --obj <PATH>          Load any Wavefront .obj polygonal 3D model
     --rd <N>              XZ resolution in chunks (default: 8 => 256x192x256 voxels)
     --height <N>          Y resolution in chunks (default: 6)
@@ -67,7 +67,7 @@ COMPARE OPTIONS:
 
 SCENARIO IDS:
     terrain_small, terrain_medium, terrain_large, terrain_huge,
-    caves_dense, flat_best, checkerboard, dynamic_city, dynamic_model
+    caves_dense, flat_best, checkerboard, dynamic_ocean, dynamic_model
 "#
     );
 }
@@ -121,7 +121,7 @@ pub fn run_cli(registry: Vec<MesherRegistration>) {
                     "--pattern" => {
                         i += 1;
                         pattern = MorphPattern::from_str_opt(&args[i]).unwrap_or_else(|| {
-                            eprintln!("Unknown pattern '{}'. Use: ocean, city, gyroid", args[i]);
+                            eprintln!("Unknown pattern '{}'. Use: ocean", args[i]);
                             std::process::exit(1);
                         });
                     }
@@ -144,7 +144,7 @@ pub fn run_cli(registry: Vec<MesherRegistration>) {
             let mut rd_xz = 8usize;
             let mut rd_y = 6usize;
             let mut mesher_id: Option<String> = None;
-            let mut preset = PolyModelPreset::TrefoilKnot;
+            let mut preset = PolyModelPreset::CrateredMoon;
             let mut obj_path: Option<String> = None;
             let mut solid = true;
             let mut deform = true;
@@ -169,7 +169,7 @@ pub fn run_cli(registry: Vec<MesherRegistration>) {
                         i += 1;
                         preset = PolyModelPreset::from_str_opt(&args[i]).unwrap_or_else(|| {
                             eprintln!(
-                                "Unknown model '{}'. Use: knot, ship, mech, morph, moon, collision",
+                                "Unknown model '{}'. Use: moon, collision, sandbox",
                                 args[i]
                             );
                             std::process::exit(1);

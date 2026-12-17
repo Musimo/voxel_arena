@@ -7,11 +7,16 @@
 layout(location = 0) in vec2 in_ndc;
 layout(location = 0) out vec4 f_color;
 
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+
 layout(push_constant) uniform PushConstants {
     // xy = light source NDC, z = viewport aspect (w/h), w = overall flare intensity (0..1+)
     vec4 source_params;
     // rgb = light source tint, a = starburst strength (1.0 for Sun, 0.35 for impact flash)
     vec4 tint_starburst;
+    // x = source depth in [0..1] (1.0 for distant Sun), y = disc sample radius (screen Y),
+    // z = depth comparison bias, w = 1.0 if Sun (suppress halo over foreground geometry)
+    vec4 occl_params;
 } pc;
 
 const float PI = 3.14159265359;
@@ -110,11 +115,60 @@ void main() {
     }
 
     float aspect = max(pc.source_params.z, 0.25);
+
+    // 17-sample circular solar-disc occlusion test against the scene depth buffer!
+    // Smoothly extinguishes the Sun halo, diffraction starburst & all lens ghosts when geometry
+    // (Moon, crater rim, asteroid, station, terrain) eclipses the light source!
+    vec2 src_uv = pc.source_params.xy * 0.5 + 0.5;
+    float src_depth = pc.occl_params.x;
+    float disc_ry = pc.occl_params.y;
+    float depth_bias = pc.occl_params.z;
+    float thresh = src_depth - depth_bias;
+    vec2 disc_r = vec2(disc_ry / aspect, disc_ry);
+
+    float open_w = 0.0;
+    float total_w = 2.0;
+    if (texture(depth_tex, clamp(src_uv, vec2(0.0005), vec2(0.9995))).r >= thresh) {
+        open_w += 2.0;
+    }
+    // Inner ring (6 samples at 0.48 * R)
+    for (int i = 0; i < 6; ++i) {
+        float a = float(i) * (TAU / 6.0) + 0.26;
+        vec2 suv = clamp(src_uv + vec2(cos(a), sin(a)) * (disc_r * 0.48), vec2(0.0005), vec2(0.9995));
+        if (texture(depth_tex, suv).r >= thresh) {
+            open_w += 1.2;
+        }
+        total_w += 1.2;
+    }
+    // Outer ring (10 samples at 0.95 * R)
+    for (int i = 0; i < 10; ++i) {
+        float a = float(i) * (TAU / 10.0);
+        vec2 suv = clamp(src_uv + vec2(cos(a), sin(a)) * (disc_r * 0.95), vec2(0.0005), vec2(0.9995));
+        if (texture(depth_tex, suv).r >= thresh) {
+            open_w += 1.0;
+        }
+        total_w += 1.0;
+    }
+
+    float vis = open_w / total_w;
+    if (vis <= 0.001) {
+        discard;
+    }
+    // Smooth perceptual flare response when emerging from behind a lunar limb ("diamond ring"!)
+    float vis_smooth = smoothstep(0.0, 1.0, vis);
+    intensity *= vis_smooth;
+
     // Aspect-corrected optical lens coordinates centered at (0, 0)
     vec2 uv = vec2(in_ndc.x * aspect, in_ndc.y);
     vec2 src = vec2(pc.source_params.x * aspect, pc.source_params.y);
     vec3 base_tint = pc.tint_starburst.rgb;
     float star_amt = pc.tint_starburst.a;
+
+    // Check whether THIS pixel is foreground geometry (prevents Sun halo bleeding over occluders!)
+    vec2 frag_uv = in_ndc * 0.5 + 0.5;
+    float frag_depth = texture(depth_tex, frag_uv).r;
+    bool is_fg_geom = (pc.occl_params.w > 0.5) && (frag_depth < 0.9999);
+    float halo_fg_mask = is_fg_geom ? 0.14 : 1.0;
 
     // Gentle attenuation when light source sits right at (0,0) so overlapping ghosts don't clip
     float src_dist = length(src);
@@ -142,8 +196,9 @@ void main() {
         float rays = (spike10 * 0.55 + spike5_soft * 0.14) * ray_falloff;
 
         // Soft optical veiling glare + thin rainbow diffraction ring tight around the Sun
-        float veil = exp(-dist * 5.5) * 0.24 + exp(-dist * 1.8) * 0.055;
-        vec3 tight_ring = ring_ghost(uv, src, 1.0, 0.14, 0.028, 0.012, vec3(0.95, 0.82, 0.70)) * 0.12;
+        // Masked strongly on foreground geometry so the halo never glows through solid bodies!
+        float veil = (exp(-dist * 5.5) * 0.24 + exp(-dist * 1.8) * 0.055) * halo_fg_mask;
+        vec3 tight_ring = ring_ghost(uv, src, 1.0, 0.14, 0.028, 0.012, vec3(0.95, 0.82, 0.70)) * (0.12 * halo_fg_mask);
 
         col += (base_tint * (rays + veil) + tight_ring) * (intensity * star_amt);
     }

@@ -1,0 +1,280 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// Sparse Column Prefix-XOR Solid Resolver + Exact 64-bit Voxel & Active-Chunk Counter!
+//
+// In solid_mode == 1:
+//   - Dispatched via dispatch_indirect with [active_xz_count, 1, 1] workgroups.
+//   - Each workgroup (256 threads, 4 columns/thread = 1024 Y-columns) marches cy = 0..size_y-1
+//     for ONE active (cx, cz) column stack.
+//   - Resolves 1-bit surface crossing toggles into exact 32-bit solid bitmasks in 5 bit-ops!
+//   - 100% solid interior chunks (all 1024 columns == 0xFFFFFFFF) are tagged SOLID_SENTINEL
+//     (0xFFFFFFFE) in page_table with ZERO 4 KB pool memory allocated!
+//   - Mixed interior chunks allocate a pool slot on the fly.
+//
+// In solid_mode == 0 (Hollow Surface Shell):
+//   - Dispatched with [alloc_count, 1, 1] workgroups; simply counts exact solid voxels & active chunks.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint size_x;
+    uint size_y;
+    uint size_z;
+    uint max_pool_slots;
+    uint max_solid_slots;
+    uint solid_mode;
+} pc;
+
+layout(std430, set = 0, binding = 0) buffer PageTable {
+    uint page_table[];
+};
+
+layout(std430, set = 0, binding = 1) buffer PoolChunks {
+    uvec4 pool_chunks_v4[];
+};
+
+layout(std430, set = 0, binding = 2) buffer PoolCoords {
+    uvec4 pool_coords[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer ChunkPositions {
+    vec4 chunk_positions[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer ActiveXzList {
+    uint active_xz_list[];
+};
+
+layout(std430, set = 0, binding = 5) writeonly buffer SolidList {
+    uvec4 solid_list[];
+};
+
+layout(std430, set = 0, binding = 6) buffer Counters {
+    // [0]=alloc_count, [1]=active_xz_count, [2]=solid_count, [3]=quad_count,
+    // [4]=voxels_lo, [5]=voxels_hi, [6]=active_chunks, [7]=solid_pos_count,
+    // [8]=prev_alloc_count, [9]=pool_overflow
+    uint counters[];
+};
+
+layout(std430, set = 0, binding = 7) readonly buffer XzBounds {
+    // [xz_idx*2] = min_cy, [xz_idx*2 + 1] = max_cy
+    uint xz_bounds[];
+};
+
+shared uint sh_slot;
+shared uint sh_cy;
+shared uint sh_any_one;
+shared uint sh_any_zero;
+shared uint sh_vox_sum;
+shared uint sh_has_parity;
+
+void add_voxels_64(uint count) {
+    if (count == 0u) return;
+    uint prev = atomicAdd(counters[4], count);
+    if (prev + count < prev) {
+        atomicAdd(counters[5], 1u);
+    }
+}
+
+uint prefix_xor32(uint t, inout uint parity) {
+    uint s = t;
+    s ^= s << 1u;
+    s ^= s << 2u;
+    s ^= s << 4u;
+    s ^= s << 8u;
+    s ^= s << 16u;
+    if (parity != 0u) {
+        s ^= 0xFFFFFFFFu;
+    }
+    parity = s >> 31u;
+    return s;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+
+    // Surface Shell mode: just count exact voxels & active chunks for each allocated slot
+    if (pc.solid_mode == 0u) {
+        uint slot = gl_WorkGroupID.x;
+        if (slot >= pc.max_pool_slots) return;
+        if (lid == 0u) {
+            sh_vox_sum = 0u;
+            sh_slot = pool_coords[slot].w;
+        }
+        barrier();
+        if (sh_slot == 0u) return;
+
+        uvec4 v = pool_chunks_v4[slot * 256u + lid];
+        uint c = bitCount(v.x) + bitCount(v.y) + bitCount(v.z) + bitCount(v.w);
+        uint sg = subgroupAdd(c);
+        if (subgroupElect() && sg > 0u) {
+            atomicAdd(sh_vox_sum, sg);
+        }
+        barrier();
+        if (lid == 0u && sh_vox_sum > 0u) {
+            add_voxels_64(sh_vox_sum);
+            atomicAdd(counters[6], 1u);
+        }
+        return;
+    }
+
+    // Solid XOR mode: 1 workgroup per active (cx, cz) column stack, tightly bounded to [min_cy..max_cy]!
+    uint xz_idx = active_xz_list[gl_WorkGroupID.x];
+    uint min_cy = xz_bounds[xz_idx * 2u];
+    uint max_cy = xz_bounds[xz_idx * 2u + 1u];
+    if (min_cy > max_cy || min_cy >= pc.size_y) return;
+    max_cy = min(max_cy, pc.size_y - 1u);
+
+    uint cx = xz_idx / pc.size_z;
+    uint cz = xz_idx - cx * pc.size_z;
+    uint yz = pc.size_y * pc.size_z;
+    uint cx_base = cx * yz + cz;
+
+    uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+    uint col_voxels = 0u;
+    uint col_active_chunks = 0u;
+
+    if (lid == 0u) {
+        sh_has_parity = 0u;
+    }
+    barrier();
+
+    uint cy = min_cy;
+    while (cy <= max_cy) {
+        if (lid == 0u) {
+            if (sh_has_parity == 0u) {
+                // Zero-barrier scalar fast-skip over empty air gaps between bodies/fragments!
+                while (cy <= max_cy) {
+                    uint sl = page_table[cx_base + cy * pc.size_z];
+                    if (sl < pc.max_pool_slots) {
+                        sh_slot = sl;
+                        break;
+                    }
+                    cy++;
+                }
+                sh_cy = cy;
+                if (cy > max_cy) {
+                    sh_slot = 0xFFFFFFFFu;
+                }
+            } else {
+                sh_cy = cy;
+                sh_slot = page_table[cx_base + cy * pc.size_z];
+            }
+            sh_any_one = 0u;
+            sh_any_zero = 0u;
+            sh_vox_sum = 0u;
+        }
+        barrier();
+
+        cy = sh_cy;
+        if (cy > max_cy) break;
+        uint chunk_idx = cx_base + cy * pc.size_z;
+
+        if (sh_slot < pc.max_pool_slots) {
+            // Surface chunk allocated in Pass 1: 128-bit coalesced LDG.E.128 + 5-op prefix-XOR + STG.E.128!
+            uint idx4 = sh_slot * 256u + lid;
+            uvec4 raw = pool_chunks_v4[idx4];
+            uint s0 = prefix_xor32(raw.x, p0);
+            uint s1 = prefix_xor32(raw.y, p1);
+            uint s2 = prefix_xor32(raw.z, p2);
+            uint s3 = prefix_xor32(raw.w, p3);
+            pool_chunks_v4[idx4] = uvec4(s0, s1, s2, s3);
+
+            uint c = bitCount(s0) + bitCount(s1) + bitCount(s2) + bitCount(s3);
+            uint sg = subgroupAdd(c);
+            if (subgroupElect() && sg > 0u) {
+                atomicAdd(sh_vox_sum, sg);
+            }
+            if (subgroupAny((p0 | p1 | p2 | p3) != 0u) && subgroupElect()) {
+                atomicOr(sh_any_one, 1u);
+            }
+            barrier();
+            if (lid == 0u) {
+                if (sh_vox_sum > 0u) {
+                    col_voxels += sh_vox_sum;
+                    col_active_chunks += 1u;
+                }
+                sh_has_parity = sh_any_one;
+            }
+        } else {
+            // No triangle crossed this chunk, and sh_has_parity == 1u: inspect carried-in parity!
+            bool any1 = (p0 | p1 | p2 | p3) != 0u;
+            bool any0 = (p0 & p1 & p2 & p3) == 0u;
+            if (subgroupAny(any1) && subgroupElect()) {
+                atomicOr(sh_any_one, 1u);
+            }
+            if (subgroupAny(any0) && subgroupElect()) {
+                atomicOr(sh_any_zero, 1u);
+            }
+            barrier();
+
+            if (sh_any_one == 0u) {
+                if (lid == 0u) sh_has_parity = 0u;
+            } else if (sh_any_zero == 0u) {
+                // 100% SOLID interior chunk -> tag SOLID_SENTINEL (0xFFFFFFFE) with ZERO 4 KB pool allocation!
+                if (lid == 0u) {
+                    page_table[chunk_idx] = 0xFFFFFFFEu;
+                    uint s_idx = atomicAdd(counters[2], 1u);
+                    if (s_idx < pc.max_solid_slots) {
+                        solid_list[s_idx] = uvec4(cx, cy, cz, 1u);
+                    }
+                    col_voxels += 32768u;
+                    col_active_chunks += 1u;
+                    sh_has_parity = 1u;
+                }
+            } else {
+                // Mixed vertical interior column passing through cy -> allocate 1 pool slot on the fly
+                if (lid == 0u) {
+                    if (atomicOr(counters[0], 0u) >= pc.max_pool_slots) {
+                        counters[9] = 1u;
+                        sh_slot = 0xFFFFFFFFu;
+                    } else {
+                        uint cand = atomicAdd(counters[0], 1u);
+                        if (cand < pc.max_pool_slots) {
+                            page_table[chunk_idx] = cand;
+                            pool_coords[cand] = uvec4(cx, cy, cz, 1u);
+                            chunk_positions[cand] = vec4(float(cx * 32u), float(cy * 32u), float(cz * 32u), 0.0);
+                            sh_slot = cand;
+                        } else {
+                            counters[9] = 1u;
+                            sh_slot = 0xFFFFFFFFu;
+                        }
+                    }
+                    sh_has_parity = 1u;
+                }
+                barrier();
+                if (sh_slot < pc.max_pool_slots) {
+                    uint s0 = (p0 != 0u) ? 0xFFFFFFFFu : 0u;
+                    uint s1 = (p1 != 0u) ? 0xFFFFFFFFu : 0u;
+                    uint s2 = (p2 != 0u) ? 0xFFFFFFFFu : 0u;
+                    uint s3 = (p3 != 0u) ? 0xFFFFFFFFu : 0u;
+                    pool_chunks_v4[sh_slot * 256u + lid] = uvec4(s0, s1, s2, s3);
+
+                    uint c = (p0 + p1 + p2 + p3) * 32u;
+                    uint sg = subgroupAdd(c);
+                    if (subgroupElect() && sg > 0u) {
+                        atomicAdd(sh_vox_sum, sg);
+                    }
+                    barrier();
+                    if (lid == 0u) {
+                        col_voxels += sh_vox_sum;
+                        col_active_chunks += 1u;
+                    }
+                }
+            }
+        }
+        cy++;
+        barrier();
+    }
+
+    if (lid == 0u) {
+        add_voxels_64(col_voxels);
+        if (col_active_chunks > 0u) {
+            atomicAdd(counters[6], col_active_chunks);
+        }
+    }
+}

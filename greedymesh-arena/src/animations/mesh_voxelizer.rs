@@ -1,4 +1,4 @@
-// animations/mesh_voxelizer.rs — Real-time GPU polygonal 3D model voxelizer
+// animations/mesh_voxelizer.rs вЂ” Real-time GPU polygonal 3D model voxelizer
 //
 // Builds watertight polygonal triangle meshes (Trefoil Knot, Starfighter, Walking Mech,
 // Morphing Polyhedron) or loads any Wavefront `.obj` file, animates them in 3D
@@ -53,50 +53,800 @@ pub struct GpuPolyTri {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolyModelPreset {
-    TrefoilKnot,
-    Starfighter,
-    WalkingMech,
-    MorphPolyhedron,
     CrateredMoon,
     MoonCollision,
+    MoonSandbox,
     CustomObj,
 }
 
 impl PolyModelPreset {
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
-            "knot" | "trefoil" | "torus" | "1" => Some(Self::TrefoilKnot),
-            "ship" | "starfighter" | "fighter" | "spaceship" | "2" => Some(Self::Starfighter),
-            "mech" | "robot" | "walker" | "3" => Some(Self::WalkingMech),
-            "morph" | "crystal" | "poly" | "polyhedron" | "4" => Some(Self::MorphPolyhedron),
-            "moon" | "lunar" | "crater" | "luna" | "5" => Some(Self::CrateredMoon),
-            "collision" | "impact" | "moons" | "crash" | "6" => Some(Self::MoonCollision),
+            "moon" | "lunar" | "crater" | "luna" | "1" | "5" => Some(Self::CrateredMoon),
+            "collision" | "impact" | "moons" | "crash" | "2" | "6" => Some(Self::MoonCollision),
+            "sandbox" | "drag" | "interactive" | "play" | "3" | "7" => Some(Self::MoonSandbox),
             _ => None,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::TrefoilKnot => "Trefoil Knot",
-            Self::Starfighter => "Starfighter",
-            Self::WalkingMech => "Walking Mech",
-            Self::MorphPolyhedron => "Morph Crystal",
             Self::CrateredMoon => "Cratered Moon",
             Self::MoonCollision => "Moon Collision",
+            Self::MoonSandbox => "Moon Sandbox (Drag & Smash!)",
             Self::CustomObj => "Custom OBJ",
         }
     }
 
     pub fn deform_mode(self) -> u32 {
         match self {
-            Self::TrefoilKnot | Self::CustomObj => 0,
-            Self::Starfighter => 1,
-            Self::WalkingMech => 2,
-            Self::MorphPolyhedron => 3,
+            Self::CustomObj => 0,
             Self::CrateredMoon => 4,
             Self::MoonCollision => 5,
+            Self::MoonSandbox => 6,
         }
     }
+}
+
+pub const MAX_SANDBOX_IMPACTS: usize = 8;
+pub const MAX_DEBRIS_BURSTS: usize = 4;
+
+/// GPU uniform buffer driving interactive Mode 6 (`MoonSandbox`) live positions,
+/// velocities, up to 8 cumulative permanent impacts, and 4 simultaneous independent
+/// debris-burst clouds (old fragments keep flying when new impacts break off fresh crust!).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SandboxGpuData {
+    pub pos_a_spin: [f32; 4],      // xyz = pos_a, w = spin_a
+    pub pos_b_spin: [f32; 4],      // xyz = pos_b, w = spin_b
+    pub vel_a_dt: [f32; 4],        // xyz = latest vel_a_at_hit, w = latest dt_impact (<0 before 1st hit)
+    pub vel_b_energy: [f32; 4],    // xyz = latest vel_b_at_hit, w = latest impact_energy
+    pub impact_n_tilt: [f32; 4],   // xyz = latest n_imp, w = rot_a_z
+    pub imp_loc_a_sb: [f32; 4],    // xyz = latest imp_loc on Moon A, w = scale_b
+    pub imp_loc_b_time: [f32; 4],  // xyz = latest shear_loc on Moon B, w = total_time
+    pub t_graz_a: [f32; 4],        // xyz = latest grazing tangent on Moon A, w = first_impact_age
+    pub hit_pos_a: [f32; 4],       // xyz = latest pos_a at hit, w = impact_count (0..8)
+    pub hit_pos_b: [f32; 4],       // xyz = latest pos_b at hit, w = plate1_tau (<0 if attached)
+    pub hit_pt_pad: [f32; 4],      // xyz = latest impact_pt at hit, w = plate2_tau (<0 if attached)
+    pub station_hit: [f32; 4],     // xyz = station_hit_pos_a, w = station_tau (<0 if still orbiting)
+    pub station_vel: [f32; 4],     // xyz = station_hit_vel_a, w = station_hit_time
+    pub station_nimp: [f32; 4],    // xyz = station_hit_n_imp, w = station_hit_energy
+    pub imp_a_hist: [[f32; 4]; MAX_SANDBOX_IMPACTS],   // xyz = imp_loc_a[i], w = energy[i]
+    pub imp_b_hist: [[f32; 4]; MAX_SANDBOX_IMPACTS],   // xyz = imp_loc_b[i], w = age[i]
+    pub t_graz_hist: [[f32; 4]; MAX_SANDBOX_IMPACTS],  // xyz = t_graz_a[i],  w = 0
+    // 4 independent simultaneous debris burst clouds (85 power-law rocks per burst!)
+    pub burst_pos_a: [[f32; 4]; MAX_DEBRIS_BURSTS],    // xyz = pos_a at burst[s], w = age (<0 inactive)
+    pub burst_vel_a: [[f32; 4]; MAX_DEBRIS_BURSTS],    // xyz = vel_a_post[s],     w = energy[s]
+    pub burst_nimp: [[f32; 4]; MAX_DEBRIS_BURSTS],     // xyz = n_imp[s],          w = fresh_crust_frac[s]
+    pub burst_pos_b: [[f32; 4]; MAX_DEBRIS_BURSTS],    // xyz = pos_b at burst[s], w = r_crust_a[s]
+    pub burst_vel_b: [[f32; 4]; MAX_DEBRIS_BURSTS],    // xyz = vel_b_post[s],     w = scale_b_at_hit[s]
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SandboxDebrisBurst {
+    pub active: bool,
+    pub age: f32,
+    pub pos_a: Vec3,
+    pub vel_a: Vec3,
+    pub pos_b: Vec3,
+    pub vel_b: Vec3,
+    pub n_imp: Vec3,
+    pub energy: f32,
+    pub fresh_crust: f32,
+    pub r_crust_a: f32,
+    pub scale_b: f32,
+}
+
+impl Default for SandboxDebrisBurst {
+    fn default() -> Self {
+        Self {
+            active: false,
+            age: -1.0,
+            pos_a: Vec3::ZERO,
+            vel_a: Vec3::ZERO,
+            pos_b: Vec3::ZERO,
+            vel_b: Vec3::ZERO,
+            n_imp: Vec3::X,
+            energy: 1.0,
+            fresh_crust: 1.0,
+            r_crust_a: 0.34,
+            scale_b: 1.0,
+        }
+    }
+}
+
+impl Default for SandboxGpuData {
+    fn default() -> Self {
+        bytemuck::Zeroable::zeroed()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SandboxImpactRecord {
+    pub imp_loc_a: Vec3,
+    pub imp_loc_b: Vec3,
+    pub t_graz_a: Vec3,
+    pub energy: f32,
+    pub age: f32,
+}
+
+/// Interactive two-moon physics sandbox: both moons start stationary (`v = 0`) and can be
+/// grabbed, dragged, and flung into each other with the mouse at any angle and speed!
+/// Damage accumulates permanently across multiple impacts until Reset (`R`).
+#[derive(Clone, Debug)]
+pub struct MoonSandboxState {
+    pub pos_a: Vec3,
+    pub vel_a: Vec3,
+    pub spin_a: f32,
+    pub rot_a_z: f32,
+
+    pub pos_b: Vec3,
+    pub vel_b: Vec3,
+    pub spin_b: f32,
+    pub scale_b: f32,
+
+    pub time_total: f32,
+    pub has_impacted: bool,
+    pub impact_count: u32,
+    pub dt_impact: f32,
+    pub first_impact_age: f32,
+    pub impact_energy: f32,
+    pub impact_normal: Vec3,
+    pub imp_loc_a: Vec3,
+    pub imp_loc_b: Vec3,
+    pub t_graz_a: Vec3,
+    pub spin_a_at_hit: f32,
+    pub hit_pos_a: Vec3,
+    pub hit_pos_b: Vec3,
+    pub hit_pt: Vec3,
+    pub vel_a_at_hit: Vec3,
+    pub vel_b_at_hit: Vec3,
+
+    // Cumulative history of up to 8 impacts (scars, craters & fractures never roll back!)
+    pub impacts: Vec<SandboxImpactRecord>,
+    // 4 independent simultaneous debris burst clouds (old rocks keep flying on new hits!)
+    pub bursts: [SandboxDebrisBurst; MAX_DEBRIS_BURSTS],
+    pub next_burst_slot: usize,
+
+    // Latched permanent delamination state for Hero Plates #1 & #2 and Orbital Station
+    pub plate1_tau: f32, // < 0 while still attached
+    pub plate2_tau: f32, // < 0 while still attached
+    pub station_tau: f32, // < 0 while still in low lunar orbit
+    pub station_hit_time: f32,
+    pub station_hit_pos_a: Vec3,
+    pub station_hit_vel_a: Vec3,
+    pub station_hit_n_imp: Vec3,
+    pub station_hit_energy: f32,
+
+    // Mouse drag state (body: None, Some(0) = Moon A, Some(1) = Moon B)
+    pub grabbed: Option<usize>,
+    pub drag_plane_depth: f32,
+    pub drag_grab_offset_world: Vec3,
+    pub drag_target_model: Vec3,
+    pub drag_throw_vel: Vec3,
+}
+
+impl Default for MoonSandboxState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MoonSandboxState {
+    pub const R_A: f32 = 0.34;
+    pub const R_B: f32 = 0.20;
+
+    pub fn new() -> Self {
+        Self {
+            pos_a: Vec3::new(-0.42, 0.0, 0.0),
+            vel_a: Vec3::ZERO,
+            spin_a: 0.0,
+            rot_a_z: 0.0,
+            pos_b: Vec3::new(0.46, 0.06, 0.0),
+            vel_b: Vec3::ZERO,
+            spin_b: 0.0,
+            scale_b: 1.0,
+            time_total: 0.0,
+            has_impacted: false,
+            impact_count: 0,
+            dt_impact: -1.0,
+            first_impact_age: -1.0,
+            impact_energy: 1.0,
+            impact_normal: Vec3::X,
+            imp_loc_a: Vec3::X,
+            imp_loc_b: -Vec3::X,
+            t_graz_a: Vec3::Y,
+            spin_a_at_hit: 0.0,
+            hit_pos_a: Vec3::ZERO,
+            hit_pos_b: Vec3::ZERO,
+            hit_pt: Vec3::ZERO,
+            vel_a_at_hit: Vec3::ZERO,
+            vel_b_at_hit: Vec3::ZERO,
+            impacts: Vec::new(),
+            bursts: [SandboxDebrisBurst::default(); MAX_DEBRIS_BURSTS],
+            next_burst_slot: 0,
+            plate1_tau: -1.0,
+            plate2_tau: -1.0,
+            station_tau: -1.0,
+            station_hit_time: 0.0,
+            station_hit_pos_a: Vec3::ZERO,
+            station_hit_vel_a: Vec3::ZERO,
+            station_hit_n_imp: Vec3::X,
+            station_hit_energy: 1.0,
+            grabbed: None,
+            drag_plane_depth: 0.0,
+            drag_grab_offset_world: Vec3::ZERO,
+            drag_target_model: Vec3::ZERO,
+            drag_throw_vel: Vec3::ZERO,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Ray-sphere intersection returning nearest positive distance `t`.
+    fn ray_sphere(orig: Vec3, dir: Vec3, center: Vec3, radius: f32) -> Option<f32> {
+        let oc = orig - center;
+        let b = oc.dot(dir);
+        let c = oc.length_squared() - radius * radius;
+        let disc = b * b - c;
+        if disc < 0.0 {
+            return None;
+        }
+        let s = disc.sqrt();
+        let t1 = -b - s;
+        if t1 > 0.0 {
+            Some(t1)
+        } else {
+            let t2 = -b + s;
+            if t2 > 0.0 { Some(t2) } else { None }
+        }
+    }
+
+    /// Try to grab Moon A (0) or Moon B (1) under the current 3D mouse ray.
+    pub fn try_grab(
+        &mut self,
+        ray_orig: Vec3,
+        ray_dir: Vec3,
+        cam_fwd: Vec3,
+        grid_center: Vec3,
+        scale_vox: f32,
+    ) -> Option<usize> {
+        let ca = grid_center + self.pos_a * scale_vox;
+        let cb = grid_center + self.pos_b * scale_vox;
+        let hit_a = Self::ray_sphere(ray_orig, ray_dir, ca, Self::R_A * scale_vox * 1.12);
+        let hit_b = Self::ray_sphere(
+            ray_orig,
+            ray_dir,
+            cb,
+            Self::R_B * self.scale_b * scale_vox * 1.25,
+        );
+
+        let picked = match (hit_a, hit_b) {
+            (Some(ta), Some(tb)) => {
+                if ta <= tb {
+                    Some((0, ca))
+                } else {
+                    Some((1, cb))
+                }
+            }
+            (Some(_), None) => Some((0, ca)),
+            (None, Some(_)) => Some((1, cb)),
+            (None, None) => None,
+        };
+
+        if let Some((idx, body_world)) = picked {
+            let depth = (body_world - ray_orig).dot(cam_fwd).max(1.0);
+            let denom = ray_dir.dot(cam_fwd);
+            let plane_hit = if denom.abs() > 1e-4 {
+                ray_orig + ray_dir * (depth / denom)
+            } else {
+                body_world
+            };
+            self.grabbed = Some(idx);
+            self.drag_plane_depth = depth;
+            self.drag_grab_offset_world = body_world - plane_hit;
+            self.drag_target_model = if idx == 0 { self.pos_a } else { self.pos_b };
+            self.drag_throw_vel = Vec3::ZERO;
+            if idx == 0 {
+                self.vel_a = Vec3::ZERO;
+            } else {
+                self.vel_b = Vec3::ZERO;
+            }
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    /// Update the 3D drag target while holding LMB on a moon.
+    pub fn update_drag_ray(
+        &mut self,
+        ray_orig: Vec3,
+        ray_dir: Vec3,
+        cam_fwd: Vec3,
+        grid_center: Vec3,
+        scale_vox: f32,
+    ) {
+        if self.grabbed.is_none() {
+            return;
+        }
+        let denom = ray_dir.dot(cam_fwd);
+        if denom.abs() <= 1e-4 {
+            return;
+        }
+        let t_plane = self.drag_plane_depth / denom;
+        if t_plane <= 0.0 {
+            return;
+        }
+        let target_world = ray_orig + ray_dir * t_plane + self.drag_grab_offset_world;
+        let mut target_model = (target_world - grid_center) / scale_vox.max(1.0);
+        // Keep dragged moon cleanly inside the interactive space arena
+        let len = target_model.length();
+        if len > 0.92 {
+            target_model *= 0.92 / len;
+        }
+        self.drag_target_model = target_model;
+    }
+
+    /// Release the currently dragged moon, launching it with the player's slingshot velocity!
+    pub fn release_grab(&mut self) {
+        if let Some(idx) = self.grabbed.take() {
+            let throw_v = self.drag_throw_vel.clamp_length_max(1.45);
+            if idx == 0 {
+                self.vel_a = throw_v;
+            } else {
+                self.vel_b = throw_v;
+            }
+            self.drag_throw_vel = Vec3::ZERO;
+        }
+    }
+
+    /// Advance real-time Newtonian rigid-body physics + sub-stepped exact sphere collision!
+    pub fn step(&mut self, dt_frame: f32) {
+        let dt_total = dt_frame.clamp(0.0, 0.05);
+        if dt_total <= 0.0 {
+            return;
+        }
+        self.time_total += dt_total;
+        if self.has_impacted {
+            self.dt_impact += dt_total;
+            self.first_impact_age += dt_total;
+            for imp in &mut self.impacts {
+                imp.age += dt_total;
+            }
+            for b in &mut self.bursts {
+                if b.active {
+                    b.age += dt_total;
+                }
+            }
+            // Progressive permanent Moon B mass loss across cumulative impacts (never regrows!)
+            let cumulative_e: f32 = self.impacts.iter().map(|i| i.energy).sum();
+            let target_s = (1.0 - 0.14 * cumulative_e.min(2.6)).clamp(0.62, 0.94);
+            let shrink_step = 1.0 - (-1.4 * dt_total).exp();
+            self.scale_b = self.scale_b.min(self.scale_b + (target_s - self.scale_b) * shrink_step);
+
+            // Latch Hero Tectonic Plates #1 & #2 permanently once ANY strong seismic wave reaches them!
+            let seed1 = Vec3::new(-0.15, 0.52, -0.84).normalize();
+            let seed2 = Vec3::new(0.42, -0.34, -0.84).normalize();
+            if self.plate1_tau >= 0.0 {
+                self.plate1_tau += dt_total;
+            } else if self.impacts.iter().any(|imp| {
+                imp.energy >= 0.55
+                    && imp.age >= imp.imp_loc_a.dot(seed1).clamp(-1.0, 1.0).acos() / 0.52 + 0.45
+            }) {
+                self.plate1_tau = 0.0;
+            }
+            if self.plate2_tau >= 0.0 {
+                self.plate2_tau += dt_total;
+            } else if self.impacts.iter().any(|imp| {
+                imp.energy >= 0.55
+                    && imp.age >= imp.imp_loc_a.dot(seed2).clamp(-1.0, 1.0).acos() / 0.52 + 0.45
+            }) {
+                self.plate2_tau = 0.0;
+            }
+
+            // Latch tiny orbital station knock-off permanently on first shockwave arrival!
+            if self.station_tau >= 0.0 {
+                self.station_tau += dt_total;
+            } else if self.first_impact_age >= 0.35 {
+                self.station_tau = 0.0;
+                self.station_hit_time = self.time_total;
+                self.station_hit_pos_a = self.pos_a;
+                self.station_hit_vel_a = self.vel_a;
+                self.station_hit_n_imp = self.impact_normal;
+                self.station_hit_energy = self.impact_energy;
+            }
+        }
+
+        // Gentle idle planetary rotation; speeds up realistically after impact!
+        let spin_a_rate = if self.has_impacted {
+            0.06 + 0.14 * self.impact_energy.min(1.4)
+        } else {
+            0.05
+        };
+        let spin_b_rate = if self.has_impacted {
+            0.14 + 0.65 * self.impact_energy.min(1.4)
+        } else {
+            0.10
+        };
+        self.spin_a += spin_a_rate * dt_total;
+        self.spin_b += spin_b_rate * dt_total;
+        if self.has_impacted {
+            self.rot_a_z -= 0.055 * self.impact_energy.min(1.4) * dt_total;
+        }
+
+        const SUBSTEPS: usize = 8;
+        let sub_dt = dt_total / SUBSTEPS as f32;
+
+        for _ in 0..SUBSTEPS {
+            // 1. Move grabbed moon smoothly toward cursor target & track slingshot throw velocity
+            if let Some(idx) = self.grabbed {
+                let cur = if idx == 0 { self.pos_a } else { self.pos_b };
+                let alpha = 1.0 - (-24.0 * sub_dt).exp();
+                let next = cur.lerp(self.drag_target_model, alpha);
+                let inst_v = (next - cur) / sub_dt.max(1e-5);
+                let v_alpha = 1.0 - (-14.0 * sub_dt).exp();
+                self.drag_throw_vel = self
+                    .drag_throw_vel
+                    .lerp(inst_v, v_alpha)
+                    .clamp_length_max(1.50);
+                if idx == 0 {
+                    self.pos_a = next;
+                } else {
+                    self.pos_b = next;
+                }
+            }
+
+            // 2. Free Newtonian motion for non-grabbed moons (+ gentle post-impact tidal gravity)
+            if self.grabbed != Some(0) {
+                self.pos_a += self.vel_a * sub_dt;
+            }
+            if self.grabbed != Some(1) {
+                if self.has_impacted {
+                    let to_a = self.pos_a - self.pos_b;
+                    let r2 = to_a.length_squared() + 0.25;
+                    self.vel_b += to_a * (0.0085 / (r2 * r2.sqrt())) * sub_dt;
+                }
+                self.pos_b += self.vel_b * sub_dt;
+            }
+
+            // 3. Soft cosmic arena cushion: keeps both moons inside the interactive volume
+            //    both before AND after impact (so you can inspect shattered moons or smash them again!)
+            {
+                let bounce = if self.has_impacted { -0.42 } else { -0.65 };
+                for &(idx, r_pad) in &[(0usize, 0.76f32), (1usize, 0.86f32)] {
+                    if self.grabbed == Some(idx) {
+                        continue;
+                    }
+                    let (pos, vel) = if idx == 0 {
+                        (&mut self.pos_a, &mut self.vel_a)
+                    } else {
+                        (&mut self.pos_b, &mut self.vel_b)
+                    };
+                    if self.has_impacted {
+                        // Gentle space damping after impact so recoiling moons settle dramatically inside frame
+                        *vel *= (-0.14 * sub_dt).exp();
+                    }
+                    if pos.x.abs() > r_pad {
+                        pos.x = pos.x.signum() * r_pad;
+                        if vel.x * pos.x > 0.0 {
+                            vel.x *= bounce;
+                        }
+                    }
+                    if pos.y.abs() > r_pad * 0.85 {
+                        pos.y = pos.y.signum() * r_pad * 0.85;
+                        if vel.y * pos.y > 0.0 {
+                            vel.y *= bounce;
+                        }
+                    }
+                    if pos.z.abs() > r_pad {
+                        pos.z = pos.z.signum() * r_pad;
+                        if vel.z * pos.z > 0.0 {
+                            vel.z *= bounce;
+                        }
+                    }
+                }
+            }
+
+            // 4. Exact real-time sphere-sphere collision detection & Newtonian impulse resolution!
+            let diff = self.pos_b - self.pos_a;
+            let dist = diff.length();
+            let min_dist = Self::R_A + Self::R_B * self.scale_b - 0.015;
+            if dist < min_dist {
+                let n_imp = if dist > 1e-4 { diff / dist } else { Vec3::X };
+                let pen = min_dist - dist;
+                let v_a_eff = if self.grabbed == Some(0) {
+                    self.drag_throw_vel
+                } else {
+                    self.vel_a
+                };
+                let v_b_eff = if self.grabbed == Some(1) {
+                    self.drag_throw_vel
+                } else {
+                    self.vel_b
+                };
+                let v_rel = v_b_eff - v_a_eff;
+                let v_n = v_rel.dot(n_imp);
+
+                // Separate overlap by inverse mass ratio (Moon A is 4.2x heavier than Moon B)
+                let inv_ma = 1.0 / 4.2f32;
+                let inv_mb = 1.0f32;
+                let inv_sum = inv_ma + inv_mb;
+                self.pos_a -= n_imp * (pen * (inv_ma / inv_sum));
+                self.pos_b += n_imp * (pen * (inv_mb / inv_sum));
+
+                let can_explode = (!self.has_impacted && v_n < -0.035)
+                    || (self.has_impacted && self.dt_impact > 0.35 && v_n < -0.055);
+
+                if can_explode {
+                    // FULL PLANETARY EXPLOSION (works on 1st, 2nd, 3rd... every hard smash!)
+                    let j_imp = -1.22 * v_n / inv_sum;
+                    let v_a_post = v_a_eff - n_imp * (j_imp * inv_ma);
+                    let v_b_post = v_b_eff + n_imp * (j_imp * inv_mb * 0.68);
+                    let energy = ((-v_n) / 0.28).clamp(0.45, 1.75);
+
+                    // Exact inverse of `rot_z(rot_y(p_loc, spin_a), rot_a_z)` on Moon A
+                    // so repeated hits from ANY angle ignite at the EXACT new contact spot!
+                    let inv_rot_a =
+                        Quat::from_rotation_y(-self.spin_a) * Quat::from_rotation_z(-self.rot_a_z);
+                    let imp_loc_a = (inv_rot_a * n_imp).normalize();
+                    let v_rel_loc_a = inv_rot_a * v_rel;
+                    let tang = v_rel_loc_a - imp_loc_a * v_rel_loc_a.dot(imp_loc_a);
+                    let t_graz_a = if tang.length_squared() > 1e-5 {
+                        tang.normalize()
+                    } else {
+                        let ref_v = if imp_loc_a.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                        imp_loc_a.cross(ref_v).normalize()
+                    };
+                    // Exact inverse of `rot_y(rot_x(p_loc, spin_b * 0.7), -spin_b)` on Moon B!
+                    let imp_loc_b = (Quat::from_rotation_x(-self.spin_b * 0.7)
+                        * Quat::from_rotation_y(self.spin_b)
+                        * (-n_imp))
+                        .normalize();
+
+                    if !self.has_impacted {
+                        self.first_impact_age = 0.0;
+                    }
+                    self.has_impacted = true;
+                    self.impact_count += 1;
+                    self.dt_impact = 0.0;
+                    self.impact_energy = energy;
+                    self.impact_normal = n_imp;
+                    self.imp_loc_a = imp_loc_a;
+                    self.imp_loc_b = imp_loc_b;
+                    self.t_graz_a = t_graz_a;
+                    self.spin_a_at_hit = self.spin_a;
+                    self.hit_pos_a = self.pos_a;
+                    self.hit_pos_b = self.pos_b;
+                    self.hit_pt = self.pos_a + n_imp * (Self::R_A - 0.01);
+                    self.vel_a_at_hit = v_a_post;
+                    self.vel_b_at_hit = v_b_post;
+                    self.vel_a = v_a_post;
+                    self.vel_b = v_b_post;
+
+                    // Estimate how much intact Moon A crust actually remains at `imp_loc_a`
+                    // before this new impact (so new debris spawns ONLY from freshly broken lunar crust!)
+                    let mut r_before = Self::R_A;
+                    for prev in &self.impacts {
+                        let ang = imp_loc_a.dot(prev.imp_loc_a).clamp(-1.0, 1.0).acos();
+                        let prev_r = 0.72 * prev.energy.clamp(0.55, 1.35).sqrt();
+                        if ang < prev_r {
+                            let d = ang / prev_r.max(1e-4);
+                            let bowl = 1.0 - d * d;
+                            let flat_bowl = bowl.min(0.80 + 0.20 * bowl);
+                            r_before -= 0.115 * flat_bowl * prev.energy.clamp(0.55, 1.35);
+                        }
+                    }
+                    let seed1 = Vec3::new(-0.15, 0.52, -0.84).normalize();
+                    let seed2 = Vec3::new(0.42, -0.34, -0.84).normalize();
+                    if self.plate1_tau >= 0.0 && imp_loc_a.dot(seed1) > 0.80 {
+                        r_before = r_before.min(0.256);
+                    }
+                    if self.plate2_tau >= 0.0 && imp_loc_a.dot(seed2) > 0.80 {
+                        r_before = r_before.min(0.256);
+                    }
+                    let r_crust_a = r_before.clamp(0.155, Self::R_A);
+                    // 1.0 when smashing fresh intact crust; tapers down if hitting an already-excavated pit!
+                    let fresh_crust = ((r_crust_a - 0.145) / (Self::R_A - 0.145)).clamp(0.20, 1.0);
+
+                    // Allocate the next independent debris burst slot (up to 4 clouds flying simultaneously!)
+                    let slot = self.next_burst_slot % MAX_DEBRIS_BURSTS;
+                    self.next_burst_slot = (self.next_burst_slot + 1) % MAX_DEBRIS_BURSTS;
+                    self.bursts[slot] = SandboxDebrisBurst {
+                        active: true,
+                        age: 0.0,
+                        pos_a: self.pos_a,
+                        vel_a: v_a_post,
+                        pos_b: self.pos_b,
+                        vel_b: v_b_post,
+                        n_imp,
+                        energy,
+                        fresh_crust,
+                        r_crust_a,
+                        scale_b: self.scale_b,
+                    };
+
+                    // Append to cumulative impact history (up to 8 permanent craters & fracture networks!)
+                    let rec = SandboxImpactRecord {
+                        imp_loc_a,
+                        imp_loc_b,
+                        t_graz_a,
+                        energy,
+                        age: 0.0,
+                    };
+                    if self.impacts.len() < MAX_SANDBOX_IMPACTS {
+                        self.impacts.push(rec);
+                    } else {
+                        // Keep earliest huge scar + rotate older middle slots while appending newest!
+                        self.impacts.remove(1);
+                        self.impacts.push(rec);
+                    }
+
+                    // Release grab on impact so both moons recoil naturally!
+                    self.grabbed = None;
+                    self.drag_throw_vel = Vec3::ZERO;
+                } else if v_n < 0.0 {
+                    // Gentle low-speed bump or within 0.35s cooldown
+                    let restitution = if self.has_impacted { 0.35 } else { 0.20 };
+                    let j = -(1.0 + restitution) * v_n / inv_sum;
+                    if self.grabbed != Some(0) {
+                        self.vel_a = v_a_eff - n_imp * (j * inv_ma);
+                    }
+                    if self.grabbed != Some(1) {
+                        self.vel_b = v_b_eff + n_imp * (j * inv_mb);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn to_gpu(&self) -> SandboxGpuData {
+        let mut imp_a_hist = [[0.0f32; 4]; MAX_SANDBOX_IMPACTS];
+        let mut imp_b_hist = [[0.0f32; 4]; MAX_SANDBOX_IMPACTS];
+        let mut t_graz_hist = [[0.0f32; 4]; MAX_SANDBOX_IMPACTS];
+        let n = self.impacts.len().min(MAX_SANDBOX_IMPACTS);
+        for (i, rec) in self.impacts.iter().take(n).enumerate() {
+            imp_a_hist[i] = [rec.imp_loc_a.x, rec.imp_loc_a.y, rec.imp_loc_a.z, rec.energy];
+            imp_b_hist[i] = [rec.imp_loc_b.x, rec.imp_loc_b.y, rec.imp_loc_b.z, rec.age];
+            t_graz_hist[i] = [rec.t_graz_a.x, rec.t_graz_a.y, rec.t_graz_a.z, 0.0];
+        }
+
+        let mut burst_pos_a = [[0.0f32; 4]; MAX_DEBRIS_BURSTS];
+        let mut burst_vel_a = [[0.0f32; 4]; MAX_DEBRIS_BURSTS];
+        let mut burst_nimp = [[0.0f32; 4]; MAX_DEBRIS_BURSTS];
+        let mut burst_pos_b = [[0.0f32; 4]; MAX_DEBRIS_BURSTS];
+        let mut burst_vel_b = [[0.0f32; 4]; MAX_DEBRIS_BURSTS];
+        for (s, b) in self.bursts.iter().enumerate() {
+            burst_pos_a[s] = [b.pos_a.x, b.pos_a.y, b.pos_a.z, if b.active { b.age } else { -1.0 }];
+            burst_vel_a[s] = [b.vel_a.x, b.vel_a.y, b.vel_a.z, b.energy];
+            burst_nimp[s] = [b.n_imp.x, b.n_imp.y, b.n_imp.z, b.fresh_crust];
+            burst_pos_b[s] = [b.pos_b.x, b.pos_b.y, b.pos_b.z, b.r_crust_a];
+            burst_vel_b[s] = [b.vel_b.x, b.vel_b.y, b.vel_b.z, b.scale_b];
+        }
+
+        SandboxGpuData {
+            pos_a_spin: [self.pos_a.x, self.pos_a.y, self.pos_a.z, self.spin_a],
+            pos_b_spin: [self.pos_b.x, self.pos_b.y, self.pos_b.z, self.spin_b],
+            vel_a_dt: [
+                self.vel_a_at_hit.x,
+                self.vel_a_at_hit.y,
+                self.vel_a_at_hit.z,
+                if self.has_impacted { self.dt_impact } else { -1.0 },
+            ],
+            vel_b_energy: [
+                self.vel_b_at_hit.x,
+                self.vel_b_at_hit.y,
+                self.vel_b_at_hit.z,
+                self.impact_energy,
+            ],
+            impact_n_tilt: [
+                self.impact_normal.x,
+                self.impact_normal.y,
+                self.impact_normal.z,
+                self.rot_a_z,
+            ],
+            imp_loc_a_sb: [
+                self.imp_loc_a.x,
+                self.imp_loc_a.y,
+                self.imp_loc_a.z,
+                self.scale_b,
+            ],
+            imp_loc_b_time: [
+                self.imp_loc_b.x,
+                self.imp_loc_b.y,
+                self.imp_loc_b.z,
+                self.time_total,
+            ],
+            t_graz_a: [
+                self.t_graz_a.x,
+                self.t_graz_a.y,
+                self.t_graz_a.z,
+                self.first_impact_age.max(0.0),
+            ],
+            hit_pos_a: [self.hit_pos_a.x, self.hit_pos_a.y, self.hit_pos_a.z, n as f32],
+            hit_pos_b: [
+                self.hit_pos_b.x,
+                self.hit_pos_b.y,
+                self.hit_pos_b.z,
+                self.plate1_tau,
+            ],
+            hit_pt_pad: [
+                self.hit_pt.x,
+                self.hit_pt.y,
+                self.hit_pt.z,
+                self.plate2_tau,
+            ],
+            station_hit: [
+                self.station_hit_pos_a.x,
+                self.station_hit_pos_a.y,
+                self.station_hit_pos_a.z,
+                self.station_tau,
+            ],
+            station_vel: [
+                self.station_hit_vel_a.x,
+                self.station_hit_vel_a.y,
+                self.station_hit_vel_a.z,
+                self.station_hit_time,
+            ],
+            station_nimp: [
+                self.station_hit_n_imp.x,
+                self.station_hit_n_imp.y,
+                self.station_hit_n_imp.z,
+                self.station_hit_energy,
+            ],
+            imp_a_hist,
+            imp_b_hist,
+            t_graz_hist,
+            burst_pos_a,
+            burst_vel_a,
+            burst_nimp,
+            burst_pos_b,
+            burst_vel_b,
+        }
+    }
+
+    /// World-space positions `(impact_pos, moon_a_pos, moon_b_pos, moon_b_radius_vox, heat, dt, cumulative_wave_age)`
+    /// for fragment magma lighting, volumetric glow, and optical lens flare.
+    pub fn world_render_params(
+        &self,
+        grid_center: Vec3,
+        scale_vox: f32,
+    ) -> (Vec3, Vec3, Vec3, f32, f32, f32, f32) {
+        let world_a = grid_center + self.pos_a * scale_vox;
+        let world_b = grid_center + self.pos_b * scale_vox;
+        let moon_b_r = scale_vox * Self::R_B * self.scale_b;
+        if !self.has_impacted {
+            return (world_a, world_a, world_b, moon_b_r, 0.0, 0.0, 0.0);
+        }
+        let dt = self.dt_impact.max(0.0);
+        let crater_dir = Quat::from_rotation_z(self.rot_a_z)
+            * Quat::from_rotation_y(self.spin_a)
+            * self.imp_loc_a;
+        let world_imp = grid_center + (self.pos_a + crater_dir * 0.32) * scale_vox;
+        let flash = (dt / 0.22).clamp(0.0, 1.0);
+        // Keep residual volcanic heat warm across repeated smashes so old craters never flash dark!
+        let residual = if self.impact_count > 1 { 0.48 } else { 0.0 };
+        let cool = (-dt * 0.09).exp();
+        let heat = ((flash * cool * self.impact_energy.clamp(0.55, 1.35)).max(residual)).clamp(0.0, 1.25);
+        // After 2nd+ hit, pass large cumulative wave age so ALL prior craters & fissures stay lit!
+        let cum_wave = if self.impact_count > 1 {
+            8.0
+        } else {
+            self.first_impact_age.max(dt)
+        };
+        (world_imp, world_a, world_b, moon_b_r, heat, dt, cum_wave)
+    }
+}
+
+/// Compact 48-byte std430 GPU crater record for infinite-resolution per-voxel lunar sculpting.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuLunarCrater {
+    pub dir_rad: [f32; 4], // xyz = unit dir on moon sphere, w = angular radius (rad)
+    pub shape: [f32; 4],   // x = depth, y = rim_height, z = floor_flat, w = central_peak
+    pub detail: [f32; 4],  // x = terrace_amp, y = rim_warp, z = ejecta_amp, w = erase_strength
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +855,11 @@ pub struct PolyMesh {
     pub preset: PolyModelPreset,
     pub vertices: Vec<GpuPolyVertex>,
     pub triangles: Vec<GpuPolyTri>,
+    /// Number of leading triangles replaced by analytic per-voxel GPU sculpting in `SparseVoxelPipeline`.
+    pub analytic_skip_tris: u32,
+    /// GPU crater catalog (first `lunar_crater_split` belong to Moon A / CrateredMoon, rest to Moon B).
+    pub lunar_craters: Vec<GpuLunarCrater>,
+    pub lunar_crater_split: u32,
 }
 
 impl PolyMesh {
@@ -114,6 +869,9 @@ impl PolyMesh {
             preset,
             vertices: Vec::new(),
             triangles: Vec::new(),
+            analytic_skip_tris: 0,
+            lunar_craters: Vec::new(),
+            lunar_crater_split: 0,
         }
     }
 
@@ -228,749 +986,400 @@ impl PolyMesh {
         self.push_closed_loft(&rings, part_id, pivot, weight);
     }
 
-    /// Append a closed watertight cylinder along the Z axis (e.g. engine nacelles).
-    fn push_cylinder_z(
-        &mut self,
-        center_xy: (f32, f32),
-        z_start: f32,
-        z_end: f32,
-        r_start: f32,
-        r_end: f32,
-        sides: usize,
-        part_id: f32,
-        pivot: Vec3,
-        weight: f32,
-    ) {
-        let make_ring = |z: f32, r: f32| -> Vec<Vec3> {
-            (0..sides)
-                .map(|i| {
-                    let a = TAU * (i as f32) / (sides as f32);
-                    Vec3::new(center_xy.0 + a.cos() * r, center_xy.1 + a.sin() * r, z)
-                })
-                .collect()
-        };
-        let rings = vec![
-            make_ring(z_start, r_start),
-            make_ring(z_start + (z_end - z_start) * 0.2, r_start * 1.08),
-            make_ring(z_start + (z_end - z_start) * 0.85, r_end * 1.05),
-            make_ring(z_end, r_end),
-        ];
-        self.push_closed_loft(&rings, part_id, pivot, weight);
-    }
 }
 
-/// 1. Watertight (2,3) Trefoil Torus Knot (~4,096 triangles)
-pub fn build_trefoil_knot() -> PolyMesh {
-    const SEGMENTS: usize = 128;
-    const RING_SIDES: usize = 16;
-    const TUBE_RADIUS: f32 = 0.24;
+/// Fast deterministic 3D lattice value noise in `[-1, 1]` for planetary relief & craters.
+#[inline]
+fn lunar_hash3(ix: i32, iy: i32, iz: i32, s: u32) -> f32 {
+    let mut h = (ix as u32).wrapping_mul(374_761_393)
+        ^ (iy as u32).wrapping_mul(668_265_263)
+        ^ (iz as u32).wrapping_mul(2_147_483_647)
+        ^ s.wrapping_mul(1_597_334_677);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    ((h ^ (h >> 16)) & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
 
-    let mut mesh = PolyMesh::new("Trefoil Knot", PolyModelPreset::TrefoilKnot);
+#[inline]
+fn lunar_noise3(p: Vec3, s: u32) -> f32 {
+    let f = p.floor();
+    let u = p - f;
+    let uu = u * u * (Vec3::splat(3.0) - u * 2.0);
+    let ix = f.x as i32;
+    let iy = f.y as i32;
+    let iz = f.z as i32;
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let x00 = lerp(lunar_hash3(ix, iy, iz, s), lunar_hash3(ix + 1, iy, iz, s), uu.x);
+    let x10 = lerp(lunar_hash3(ix, iy + 1, iz, s), lunar_hash3(ix + 1, iy + 1, iz, s), uu.x);
+    let x01 = lerp(lunar_hash3(ix, iy, iz + 1, s), lunar_hash3(ix + 1, iy, iz + 1, s), uu.x);
+    let x11 = lerp(lunar_hash3(ix, iy + 1, iz + 1, s), lunar_hash3(ix + 1, iy + 1, iz + 1, s), uu.x);
+    lerp(lerp(x00, x10, uu.y), lerp(x01, x11, uu.y), uu.z) * 2.0 - 1.0
+}
 
-    let knot_pos = |u: f32| -> Vec3 {
-        let x = u.sin() + 2.0 * (2.0 * u).sin();
-        let y = u.cos() - 2.0 * (2.0 * u).cos();
-        let z = -(3.0 * u).sin();
-        // Normalize raw trefoil (max radius ~3.0) into ~[-0.78, 0.78]
-        Vec3::new(x, z * 1.25, y) * 0.255
-    };
+#[derive(Clone, Copy)]
+struct LunarCrater {
+    dir: Vec3,
+    radius: f32,         // angular radius in radians
+    cos_cutoff: f32,     // cos(radius * 1.92) for fast rejection
+    depth: f32,          // bowl depth (fraction of moon radius)
+    rim_height: f32,     // raised ejecta rim peak
+    floor_flat: f32,     // flat floor clamp in [0, 1]
+    central_peak: f32,   // central rebound mountain height
+    terrace_amp: f32,    // terraced inner wall slump steps
+    rim_warp: f32,       // irregular polygonal rim modulation
+    ejecta_amp: f32,     // radial ejecta ridge blanket outside rim
+    erase_strength: f32, // how strongly this younger crater resurfaces older terrain inside bowl
+    seed: u32,
+}
 
-    // Build parallel-transported Frenet-like frames to avoid twist seams
-    let mut centers = Vec::with_capacity(SEGMENTS);
-    let mut tangents = Vec::with_capacity(SEGMENTS);
-    for i in 0..SEGMENTS {
-        let u = TAU * (i as f32) / (SEGMENTS as f32);
-        let eps = 0.002;
-        let p = knot_pos(u);
-        let t = (knot_pos(u + eps) - knot_pos(u - eps)).normalize();
-        centers.push(p);
-        tangents.push(t);
-    }
+const LUNAR_GRID_RES: usize = 8;
 
-    let mut normals = vec![Vec3::ZERO; SEGMENTS];
-    let mut n = {
-        let up = if tangents[0].y.abs() < 0.9 {
-            Vec3::Y
+/// Cubemap-accelerated planetary lunar topography catalog (6 x 8 x 8 spatial cells).
+/// Evaluates hundreds of multi-scale terraced craters + 4-octave ridged highland mountains in <15ms!
+struct LunarCatalog {
+    craters: Vec<LunarCrater>,
+    cells: Vec<Vec<u16>>,
+    noise_seed: u32,
+    relief_scale: f32,
+    clamp_min: f32,
+    clamp_max: f32,
+}
+
+impl LunarCatalog {
+    #[inline]
+    fn cell_index(n: Vec3) -> usize {
+        let ax = n.x.abs();
+        let ay = n.y.abs();
+        let az = n.z.abs();
+        let (face, u, v) = if ax >= ay && ax >= az {
+            if n.x >= 0.0 { (0usize, -n.z / ax, -n.y / ax) } else { (1, n.z / ax, -n.y / ax) }
+        } else if ay >= ax && ay >= az {
+            if n.y >= 0.0 { (2, n.x / ay, n.z / ay) } else { (3, n.x / ay, -n.z / ay) }
+        } else if n.z >= 0.0 {
+            (4, n.x / az, -n.y / az)
         } else {
-            Vec3::X
+            (5, -n.x / az, -n.y / az)
         };
-        tangents[0].cross(up).normalize()
-    };
-    normals[0] = n;
-    for i in 1..SEGMENTS {
-        let prev_t = tangents[i - 1];
-        let curr_t = tangents[i];
-        let rot = Quat::from_rotation_arc(prev_t, curr_t);
-        n = (rot * n).normalize();
-        // Re-orthogonalize
-        n = (n - curr_t * n.dot(curr_t)).normalize();
-        normals[i] = n;
+        let ix = (((u * 0.5 + 0.5) * LUNAR_GRID_RES as f32) as isize)
+            .clamp(0, (LUNAR_GRID_RES - 1) as isize) as usize;
+        let iy = (((v * 0.5 + 0.5) * LUNAR_GRID_RES as f32) as isize)
+            .clamp(0, (LUNAR_GRID_RES - 1) as isize) as usize;
+        (face * LUNAR_GRID_RES + iy) * LUNAR_GRID_RES + ix
     }
 
-    // Close total holonomy twist smoothly across the loop so ring SEGMENTS-1 meets ring 0 seamlessly
-    let rot_close = Quat::from_rotation_arc(tangents[SEGMENTS - 1], tangents[0]);
-    let n_wrapped = (rot_close * normals[SEGMENTS - 1]).normalize();
-    let b0 = tangents[0].cross(normals[0]).normalize();
-    let twist_err = n_wrapped.dot(b0).atan2(n_wrapped.dot(normals[0]));
-
-    for i in 0..SEGMENTS {
-        let frac = (i as f32) / (SEGMENTS as f32);
-        let corr = -twist_err * frac;
-        let t = tangents[i];
-        let base_n = normals[i];
-        let base_b = t.cross(base_n).normalize();
-        let n_i = (base_n * corr.cos() + base_b * corr.sin()).normalize();
-        let b_i = t.cross(n_i).normalize();
-        let c = centers[i];
-
-        for j in 0..RING_SIDES {
-            let v = TAU * (j as f32) / (RING_SIDES as f32);
-            let radial = (n_i * v.cos() + b_i * v.sin()).normalize();
-            let p = c + radial * TUBE_RADIUS;
-            mesh.vertices.push(GpuPolyVertex {
-                pos: [p.x, p.y, p.z, frac],
-                morph: [radial.x, radial.y, radial.z, 1.0],
-            });
-        }
+    fn cell_center(face: usize, ix: usize, iy: usize) -> Vec3 {
+        let u = ((ix as f32 + 0.5) / LUNAR_GRID_RES as f32) * 2.0 - 1.0;
+        let v = ((iy as f32 + 0.5) / LUNAR_GRID_RES as f32) * 2.0 - 1.0;
+        let p = match face {
+            0 => Vec3::new(1.0, -v, -u),
+            1 => Vec3::new(-1.0, -v, u),
+            2 => Vec3::new(u, 1.0, v),
+            3 => Vec3::new(u, -1.0, -v),
+            4 => Vec3::new(u, -v, 1.0),
+            _ => Vec3::new(-u, -v, -1.0),
+        };
+        p.normalize()
     }
 
-    for i in 0..SEGMENTS {
-        let i_next = (i + 1) % SEGMENTS;
-        let r0 = (i * RING_SIDES) as u32;
-        let r1 = (i_next * RING_SIDES) as u32;
-        for j in 0..RING_SIDES {
-            let j_next = (j + 1) % RING_SIDES;
-            let a = r0 + j as u32;
-            let b = r0 + j_next as u32;
-            let c = r1 + j_next as u32;
-            let d = r1 + j as u32;
-            mesh.triangles.push(GpuPolyTri { i0: a, i1: c, i2: b, _pad: 0 });
-            mesh.triangles.push(GpuPolyTri { i0: a, i1: d, i2: c, _pad: 0 });
-        }
-    }
-
-    mesh
-}
-
-/// 2. Watertight Polygonal Sci-Fi Starfighter (non-overlapping fuselage, swept wings, nacelles, tail)
-pub fn build_starfighter() -> PolyMesh {
-    let mut mesh = PolyMesh::new("Starfighter", PolyModelPreset::Starfighter);
-
-    // A) Sculpted octagonal fuselage along Z (+Z = nose, -Z = tail), max |x| = 0.21
-    let fuselage_stations: &[(f32, f32, f32, f32)] = &[
-        // (z, half_w, top_y, bot_y)
-        (-0.82, 0.14, 0.10, -0.09),
-        (-0.55, 0.21, 0.14, -0.11),
-        (-0.12, 0.21, 0.16, -0.12),
-        (0.18, 0.18, 0.24, -0.11), // raised cockpit canopy
-        (0.45, 0.14, 0.14, -0.09),
-        (0.75, 0.08, 0.06, -0.05),
-        (0.96, 0.025, 0.02, -0.02), // sharp nose tip
-    ];
-    let fuselage_rings: Vec<Vec<Vec3>> = fuselage_stations
-        .iter()
-        .map(|&(z, hw, ty, by)| {
-            let cy = 0.5 * (ty + by);
-            let hy = 0.5 * (ty - by);
-            vec![
-                Vec3::new(-hw, cy - hy * 0.35, z),
-                Vec3::new(-hw * 0.55, by, z),
-                Vec3::new(hw * 0.55, by, z),
-                Vec3::new(hw, cy - hy * 0.35, z),
-                Vec3::new(hw, cy + hy * 0.35, z),
-                Vec3::new(hw * 0.55, ty, z),
-                Vec3::new(-hw * 0.55, ty, z),
-                Vec3::new(-hw, cy + hy * 0.35, z),
-            ]
-        })
-        .collect();
-    mesh.push_closed_loft(&fuselage_rings, 0.0, Vec3::ZERO, 0.0);
-
-    // B) Left & Right swept delta wings (strictly outside fuselage |x| >= 0.23, zero overlap!)
-    for &side in &[-1.0f32, 1.0f32] {
-        let part_id = if side < 0.0 { 1.0 } else { 2.0 };
-        let pivot = Vec3::new(side * 0.23, 0.0, -0.10);
-
-        let wing_sections: &[(f32, f32, f32, f32)] = &[
-            // (dist_x, z_back, z_front, half_thick_y)
-            (0.23, -0.58, 0.22, 0.055),
-            (0.48, -0.62, 0.04, 0.048),
-            (0.76, -0.66, -0.16, 0.040),
-            (0.96, -0.68, -0.34, 0.032),
-        ];
-
-        let mut rings = Vec::new();
-        let mut weights = Vec::new();
-        for &(dx, zb, zf, ht) in wing_sections {
-            let x = side * dx;
-            let z_mid = 0.5 * (zb + zf);
-            let mut ring = vec![
-                Vec3::new(x, -ht * 0.7, zb),
-                Vec3::new(x, -ht, z_mid),
-                Vec3::new(x, -ht * 0.6, zf),
-                Vec3::new(x, ht * 0.6, zf),
-                Vec3::new(x, ht, z_mid),
-                Vec3::new(x, ht * 0.7, zb),
-            ];
-            if side < 0.0 {
-                ring.reverse();
-            }
-            rings.push(ring);
-            weights.push(((dx - 0.23) / (0.96 - 0.23)).clamp(0.0, 1.0));
-        }
-        // Assign per-ring weight so wing root stays fixed outside fuselage while wingtips sweep
-        let n_sides = rings[0].len();
-        let base = mesh.vertices.len() as u32;
-        for (r_idx, ring) in rings.iter().enumerate() {
-            let w = weights[r_idx];
-            for &p in ring {
-                mesh.vertices.push(GpuPolyVertex {
-                    pos: [p.x, p.y, p.z, part_id],
-                    morph: [pivot.x, pivot.y, pivot.z, w],
-                });
-            }
-        }
-        for r in 0..(rings.len() - 1) {
-            let r0 = base + (r * n_sides) as u32;
-            let r1 = base + ((r + 1) * n_sides) as u32;
-            for i in 0..n_sides {
-                let j = (i + 1) % n_sides;
-                let a = r0 + i as u32;
-                let b = r0 + j as u32;
-                let c = r1 + j as u32;
-                let d = r1 + i as u32;
-                mesh.triangles.push(GpuPolyTri { i0: a, i1: b, i2: c, _pad: 0 });
-                mesh.triangles.push(GpuPolyTri { i0: a, i1: c, i2: d, _pad: 0 });
-            }
-        }
-        let bot_center: Vec3 = rings[0].iter().copied().sum::<Vec3>() / n_sides as f32;
-        let bot_c_idx = mesh.vertices.len() as u32;
-        mesh.vertices.push(GpuPolyVertex {
-            pos: [bot_center.x, bot_center.y, bot_center.z, part_id],
-            morph: [pivot.x, pivot.y, pivot.z, weights[0]],
-        });
-        for i in 0..n_sides {
-            let j = (i + 1) % n_sides;
-            mesh.triangles.push(GpuPolyTri {
-                i0: bot_c_idx,
-                i1: base + j as u32,
-                i2: base + i as u32,
-                _pad: 0,
-            });
-        }
-        let last_ring = rings.last().unwrap();
-        let top_base = base + ((rings.len() - 1) * n_sides) as u32;
-        let top_center: Vec3 = last_ring.iter().copied().sum::<Vec3>() / n_sides as f32;
-        let top_c_idx = mesh.vertices.len() as u32;
-        mesh.vertices.push(GpuPolyVertex {
-            pos: [top_center.x, top_center.y, top_center.z, part_id],
-            morph: [pivot.x, pivot.y, pivot.z, *weights.last().unwrap()],
-        });
-        for i in 0..n_sides {
-            let j = (i + 1) % n_sides;
-            mesh.triangles.push(GpuPolyTri {
-                i0: top_c_idx,
-                i1: top_base + i as u32,
-                i2: top_base + j as u32,
-                _pad: 0,
-            });
-        }
-    }
-
-    // C) Twin engine nacelles cleanly mounted underneath/behind fuselage (y <= -0.145, zero overlap!)
-    for &side in &[-1.0f32, 1.0f32] {
-        mesh.push_cylinder_z(
-            (side * 0.14, -0.205),
-            -0.88,
-            -0.24,
-            0.078,
-            0.068,
-            12,
-            3.0,
-            Vec3::ZERO,
-            1.0,
-        );
-    }
-
-    // D) Dorsal vertical tail fin cleanly above aft fuselage (y >= 0.175, zero overlap!)
-    let fin_rings = vec![
-        vec![
-            Vec3::new(-0.04, 0.175, -0.78),
-            Vec3::new(0.04, 0.175, -0.78),
-            Vec3::new(0.04, 0.175, -0.26),
-            Vec3::new(-0.04, 0.175, -0.26),
-        ],
-        vec![
-            Vec3::new(-0.032, 0.34, -0.82),
-            Vec3::new(0.032, 0.34, -0.82),
-            Vec3::new(0.032, 0.34, -0.44),
-            Vec3::new(-0.032, 0.34, -0.44),
-        ],
-        vec![
-            Vec3::new(-0.025, 0.50, -0.86),
-            Vec3::new(0.025, 0.50, -0.86),
-            Vec3::new(0.025, 0.50, -0.62),
-            Vec3::new(-0.025, 0.50, -0.62),
-        ],
-    ];
-    mesh.push_closed_loft(&fin_rings, 3.0, Vec3::ZERO, 0.5);
-
-    mesh
-}
-
-/// 3. Watertight Articulated Walking Mech / Robot (zero self-intersection across full stride!)
-pub fn build_walking_mech() -> PolyMesh {
-    let mut mesh = PolyMesh::new("Walking Mech", PolyModelPreset::WalkingMech);
-
-    // A) Part 0: Continuous armored Pelvis -> Waist -> Chest -> Backpack torso (y in [-0.12, 0.44])
-    let torso_stations: &[(f32, f32, f32)] = &[
-        // (y, half_x, half_z)
-        (-0.12, 0.21, 0.14), // pelvis bottom
-        (-0.02, 0.24, 0.16), // pelvis upper
-        (0.06, 0.17, 0.13),  // armored waist
-        (0.16, 0.28, 0.19),  // lower chest
-        (0.36, 0.30, 0.21),  // broad upper chest
-        (0.44, 0.22, 0.16),  // shoulder deck
-    ];
-    let torso_rings: Vec<Vec<Vec3>> = torso_stations
-        .iter()
-        .map(|&(y, hx, hz)| {
-            vec![
-                Vec3::new(-hx, y, -hz * 0.7),
-                Vec3::new(-hx * 0.7, y, -hz),
-                Vec3::new(hx * 0.7, y, -hz),
-                Vec3::new(hx, y, -hz * 0.7),
-                Vec3::new(hx, y, hz * 0.7),
-                Vec3::new(hx * 0.7, y, hz),
-                Vec3::new(-hx * 0.7, y, hz),
-                Vec3::new(-hx, y, hz * 0.7),
-            ]
-        })
-        .collect();
-    mesh.push_closed_loft(&torso_rings, 0.0, Vec3::ZERO, 0.0);
-
-    // Reactor backpack cleanly behind chest (z <= -0.23, zero overlap!)
-    mesh.push_beveled_box(
-        Vec3::new(0.0, 0.24, -0.30),
-        Vec3::new(0.18, 0.16, 0.075),
-        0.025,
-        0.0,
-        Vec3::ZERO,
-        0.0,
-    );
-
-    // B) Part 1: Armored Head + Visor cleanly above torso (y >= 0.48, pivot at neck (0, 0.46, 0))
-    let head_pivot = Vec3::new(0.0, 0.46, 0.0);
-    mesh.push_beveled_box(
-        Vec3::new(0.0, 0.62, 0.01),
-        Vec3::new(0.15, 0.14, 0.15),
-        0.035,
-        1.0,
-        head_pivot,
-        1.0,
-    );
-    // Head crest antenna fin (cleanly above head, y >= 0.775)
-    mesh.push_beveled_box(
-        Vec3::new(0.0, 0.83, -0.02),
-        Vec3::new(0.035, 0.055, 0.10),
-        0.01,
-        1.0,
-        head_pivot,
-        1.0,
-    );
-
-    // C) Part 2 (Left Leg) & Part 3 (Right Leg):
-    // Hip pivot at (±0.155, -0.14, 0.0); leg top starts at y = -0.20 so even at ±30 deg swing it stays below pelvis!
-    for &(side, part_id) in &[(-1.0f32, 2.0f32), (1.0f32, 3.0f32)] {
-        let x = side * 0.155;
-        let hip_pivot = Vec3::new(x, -0.14, 0.0);
-        let leg_stations: &[(f32, f32, f32, f32)] = &[
-            // (y, z_off, half_x, half_z)
-            (-0.92, 0.04, 0.115, 0.165), // heavy armored boot sole
-            (-0.80, 0.02, 0.110, 0.145), // boot upper
-            (-0.74, -0.01, 0.088, 0.095), // ankle
-            (-0.52, -0.01, 0.102, 0.110), // shin armor
-            (-0.44, 0.01, 0.092, 0.100),  // knee joint
-            (-0.28, 0.0, 0.105, 0.105),   // thigh armor
-            (-0.20, 0.0, 0.065, 0.065),   // rounded hip cap (strictly below pelvis!)
-        ];
-        let leg_rings: Vec<Vec<Vec3>> = leg_stations
-            .iter()
-            .map(|&(y, zo, hx, hz)| {
-                vec![
-                    Vec3::new(x - hx, y, zo - hz * 0.7),
-                    Vec3::new(x - hx * 0.7, y, zo - hz),
-                    Vec3::new(x + hx * 0.7, y, zo - hz),
-                    Vec3::new(x + hx, y, zo - hz * 0.7),
-                    Vec3::new(x + hx, y, zo + hz * 0.7),
-                    Vec3::new(x + hx * 0.7, y, zo + hz),
-                    Vec3::new(x - hx * 0.7, y, zo + hz),
-                    Vec3::new(x - hx, y, zo + hz * 0.7),
-                ]
-            })
-            .collect();
-        mesh.push_closed_loft(&leg_rings, part_id, hip_pivot, 1.0);
-    }
-
-    // D) Part 4 (Left Arm) & Part 5 (Right Arm):
-    // Mounted strictly outside chest (|x| >= 0.34, chest max |x| = 0.30 -> zero overlap!)
-    for &(side, part_id) in &[(-1.0f32, 4.0f32), (1.0f32, 5.0f32)] {
-        let ax = side * 0.42;
-        let shoulder_pivot = Vec3::new(ax, 0.32, 0.0);
-        let arm_stations: &[(f32, f32, f32, f32)] = &[
-            // (y, z_off, half_x, half_z)
-            (-0.24, 0.07, 0.082, 0.115), // forearm cannon / fist
-            (-0.08, 0.04, 0.088, 0.098), // forearm armor
-            (0.06, 0.01, 0.074, 0.082),  // elbow
-            (0.24, 0.0, 0.082, 0.088),   // upper arm
-            (0.40, 0.0, 0.105, 0.120),   // heavy shoulder pauldron
-            (0.46, 0.0, 0.075, 0.085),   // pauldron bevel top
-        ];
-        let arm_rings: Vec<Vec<Vec3>> = arm_stations
-            .iter()
-            .map(|&(y, zo, hx, hz)| {
-                vec![
-                    Vec3::new(ax - hx, y, zo - hz * 0.7),
-                    Vec3::new(ax - hx * 0.7, y, zo - hz),
-                    Vec3::new(ax + hx * 0.7, y, zo - hz),
-                    Vec3::new(ax + hx, y, zo - hz * 0.7),
-                    Vec3::new(ax + hx, y, zo + hz * 0.7),
-                    Vec3::new(ax + hx * 0.7, y, zo + hz),
-                    Vec3::new(ax - hx * 0.7, y, zo + hz),
-                    Vec3::new(ax - hx, y, zo + hz * 0.7),
-                ]
-            })
-            .collect();
-        mesh.push_closed_loft(&arm_rings, part_id, shoulder_pivot, 1.0);
-    }
-
-    mesh
-}
-
-/// 4. Watertight Morphing Polyhedron (3-level subdivided icosphere = 1,280 tris or 4-level = 5,120 tris)
-///    Smoothly morphs between faceted cube, 12-point stellated crystal star, and fluted organic sculpture.
-pub fn build_morph_polyhedron() -> PolyMesh {
-    let phi = (1.0 + 5.0f32.sqrt()) * 0.5;
-    let ico_verts: Vec<Vec3> = vec![
-        Vec3::new(-1.0, phi, 0.0),
-        Vec3::new(1.0, phi, 0.0),
-        Vec3::new(-1.0, -phi, 0.0),
-        Vec3::new(1.0, -phi, 0.0),
-        Vec3::new(0.0, -1.0, phi),
-        Vec3::new(0.0, 1.0, phi),
-        Vec3::new(0.0, -1.0, -phi),
-        Vec3::new(0.0, 1.0, -phi),
-        Vec3::new(phi, 0.0, -1.0),
-        Vec3::new(phi, 0.0, 1.0),
-        Vec3::new(-phi, 0.0, -1.0),
-        Vec3::new(-phi, 0.0, 1.0),
-    ]
-    .into_iter()
-    .map(|v| v.normalize())
-    .collect();
-
-    let mut verts = ico_verts.clone();
-    let mut tris: Vec<[u32; 3]> = vec![
-        [0, 11, 5],
-        [0, 5, 1],
-        [0, 1, 7],
-        [0, 7, 10],
-        [0, 10, 11],
-        [1, 5, 9],
-        [5, 11, 4],
-        [11, 10, 2],
-        [10, 7, 6],
-        [7, 1, 8],
-        [3, 9, 4],
-        [3, 4, 2],
-        [3, 2, 6],
-        [3, 6, 8],
-        [3, 8, 9],
-        [4, 9, 5],
-        [2, 4, 11],
-        [6, 2, 10],
-        [8, 6, 7],
-        [9, 8, 1],
-    ];
-
-    // 3 subdivisions -> 20 * 64 = 1,280 triangles; 4 subdivisions -> 5,120 triangles
-    for _ in 0..4 {
-        let mut midpoint_cache: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut next_tris = Vec::with_capacity(tris.len() * 4);
-
-        let mut get_mid = |a: u32, b: u32, verts: &mut Vec<Vec3>| -> u32 {
-            let key = if a < b { (a, b) } else { (b, a) };
-            if let Some(&idx) = midpoint_cache.get(&key) {
-                return idx;
-            }
-            let mid = (verts[a as usize] + verts[b as usize]).normalize();
-            let idx = verts.len() as u32;
-            verts.push(mid);
-            midpoint_cache.insert(key, idx);
-            idx
+    /// Generate a realistic planetary power-law crater catalog (smaller, crisper, deeper geological detail).
+    /// `counts = [maria, complex_large, crisp_medium, small, micro]`
+    fn generate(
+        counts: [usize; 5],
+        relief_scale: f32,
+        clamp_min: f32,
+        clamp_max: f32,
+        noise_seed: u32,
+        rng: &mut dyn FnMut() -> f32,
+    ) -> Self {
+        let mut rand_dir = |r: &mut dyn FnMut() -> f32| -> Vec3 {
+            let z = r() * 2.0 - 1.0;
+            let a = r() * TAU;
+            let r_xy = (1.0 - z * z).max(0.0).sqrt();
+            Vec3::new(r_xy * a.cos(), z, r_xy * a.sin())
         };
 
-        for [a, b, c] in tris {
-            let ab = get_mid(a, b, &mut verts);
-            let bc = get_mid(b, c, &mut verts);
-            let ca = get_mid(c, a, &mut verts);
-            next_tris.push([a, ab, ca]);
-            next_tris.push([b, bc, ab]);
-            next_tris.push([c, ca, bc]);
-            next_tris.push([ab, bc, ca]);
+        let total: usize = counts.iter().sum();
+        let mut craters = Vec::with_capacity(total);
+        let mut cid: u32 = 1;
+
+        // 0) Ancient Maria / Wide Flooded Basins (gentle, shallow planetary seas вЂ” no cartoon golf-ball dents!)
+        for _ in 0..counts[0] {
+            let dir = rand_dir(rng);
+            let radius = 0.165 + rng() * 0.085;
+            craters.push(LunarCrater {
+                dir,
+                radius,
+                cos_cutoff: (radius * 1.92).min(std::f32::consts::PI).cos(),
+                depth: (0.024 + rng() * 0.010) * relief_scale,
+                rim_height: (0.012 + rng() * 0.005) * relief_scale,
+                floor_flat: 0.44 + rng() * 0.12,
+                central_peak: 0.0,
+                terrace_amp: 0.0022 * relief_scale,
+                rim_warp: 0.085,
+                ejecta_amp: 0.0038 * relief_scale,
+                erase_strength: 0.25,
+                seed: noise_seed ^ cid.wrapping_mul(2654435761),
+            });
+            cid += 1;
         }
-        tris = next_tris;
+
+        // 1) Complex Large Craters (Tycho / Copernicus scale: compact radius, terraced walls, central peaks, rays!)
+        for i in 0..counts[1] {
+            let dir = rand_dir(rng);
+            let radius = 0.056 + rng() * 0.048;
+            let depth = (0.024 + radius * 0.20) * relief_scale;
+            craters.push(LunarCrater {
+                dir,
+                radius,
+                cos_cutoff: (radius * 1.92).min(std::f32::consts::PI).cos(),
+                depth,
+                rim_height: depth * (0.48 + rng() * 0.10),
+                floor_flat: 0.62 + rng() * 0.14,
+                central_peak: if i % 3 != 2 { depth * (0.42 + rng() * 0.18) } else { 0.0 },
+                terrace_amp: depth * 0.095,
+                rim_warp: 0.070,
+                ejecta_amp: depth * 0.14,
+                erase_strength: 0.52,
+                seed: noise_seed ^ cid.wrapping_mul(2654435761),
+            });
+            cid += 1;
+        }
+
+        // 2) Crisp Medium Craters (deep clean bowls, sharp elevated lips, subtle inner terraces)
+        for i in 0..counts[2] {
+            let dir = rand_dir(rng);
+            let radius = 0.026 + rng() * 0.028;
+            let depth = (0.014 + radius * 0.30) * relief_scale;
+            craters.push(LunarCrater {
+                dir,
+                radius,
+                cos_cutoff: (radius * 1.92).min(std::f32::consts::PI).cos(),
+                depth,
+                rim_height: depth * (0.46 + rng() * 0.10),
+                floor_flat: 0.78 + rng() * 0.10,
+                central_peak: if radius > 0.044 && i % 4 == 0 { depth * 0.32 } else { 0.0 },
+                terrace_amp: if radius > 0.038 { depth * 0.055 } else { 0.0 },
+                rim_warp: 0.052,
+                ejecta_amp: depth * 0.09,
+                erase_strength: 0.58,
+                seed: noise_seed ^ cid.wrapping_mul(2654435761),
+            });
+            cid += 1;
+        }
+
+        // 3) Small Sharp Craters (dense overlapping pockmarks across maria floors & highland ridges)
+        for _ in 0..counts[3] {
+            let dir = rand_dir(rng);
+            let radius = 0.0145 + rng() * 0.0115;
+            let depth = (0.0085 + radius * 0.34) * relief_scale;
+            craters.push(LunarCrater {
+                dir,
+                radius,
+                cos_cutoff: (radius * 1.92).min(std::f32::consts::PI).cos(),
+                depth,
+                rim_height: depth * 0.44,
+                floor_flat: 0.88,
+                central_peak: 0.0,
+                terrace_amp: 0.0,
+                rim_warp: 0.035,
+                ejecta_amp: 0.0,
+                erase_strength: 0.45,
+                seed: noise_seed ^ cid.wrapping_mul(2654435761),
+            });
+            cid += 1;
+        }
+
+        // 4) Fine Micro-Craters (razor-sharp circular micro-impacts down to 0.0036 rad baked into 2048^2 cubemap!)
+        for _ in 0..counts[4] {
+            let dir = rand_dir(rng);
+            let u = rng();
+            let radius = 0.0036 + u * u * 0.0110;
+            let depth = (0.0038 + radius * 0.35) * relief_scale;
+            craters.push(LunarCrater {
+                dir,
+                radius,
+                cos_cutoff: (radius * 1.92).min(std::f32::consts::PI).cos(),
+                depth,
+                rim_height: depth * 0.44,
+                floor_flat: 0.90,
+                central_peak: 0.0,
+                terrace_amp: 0.0,
+                rim_warp: 0.0,
+                ejecta_amp: 0.0,
+                erase_strength: 0.38,
+                seed: noise_seed ^ cid.wrapping_mul(2654435761),
+            });
+            cid += 1;
+        }
+
+        // Build conservative 6x8x8 cubemap lookup table (cell half-angle <= 0.22 rad)
+        let num_cells = 6 * LUNAR_GRID_RES * LUNAR_GRID_RES;
+        let mut cells: Vec<Vec<u16>> = vec![Vec::new(); num_cells];
+        let mut centers = Vec::with_capacity(num_cells);
+        for f in 0..6 {
+            for iy in 0..LUNAR_GRID_RES {
+                for ix in 0..LUNAR_GRID_RES {
+                    centers.push(Self::cell_center(f, ix, iy));
+                }
+            }
+        }
+        const CELL_MARGIN: f32 = 0.25;
+        for (idx, c) in craters.iter().enumerate() {
+            let cos_bound = (c.radius * 1.92 + CELL_MARGIN).min(std::f32::consts::PI).cos();
+            for (cell_i, &cc) in centers.iter().enumerate() {
+                if cc.dot(c.dir) >= cos_bound {
+                    cells[cell_i].push(idx as u16);
+                }
+            }
+        }
+
+        Self {
+            craters,
+            cells,
+            noise_seed,
+            relief_scale,
+            clamp_min,
+            clamp_max,
+        }
     }
 
-    let mut mesh = PolyMesh::new("Morph Crystal", PolyModelPreset::MorphPolyhedron);
-    mesh.vertices.reserve(verts.len());
-    for &p in &verts {
-        // Compute 12-spike stellated star target based on maximum dot product with the 12 icosahedron poles
-        let mut max_dot = 0.0f32;
-        for &pole in &ico_verts {
-            max_dot = max_dot.max(p.dot(pole));
-        }
-        let spike = max_dot.max(0.0).powf(6.0);
-        let star_r = 0.48 + 0.62 * spike;
-        let star = p * star_r;
-        let base_p = p * 0.85;
-
-        mesh.vertices.push(GpuPolyVertex {
-            pos: [base_p.x, base_p.y, base_p.z, 0.0],
-            morph: [star.x, star.y, star.z, 1.0],
-        });
+    fn to_gpu(&self) -> Vec<GpuLunarCrater> {
+        self.craters
+            .iter()
+            .map(|c| GpuLunarCrater {
+                dir_rad: [c.dir.x, c.dir.y, c.dir.z, c.radius],
+                shape: [c.depth, c.rim_height, c.floor_flat, c.central_peak],
+                detail: [c.terrace_amp, c.rim_warp, c.ejecta_amp, c.erase_strength],
+            })
+            .collect()
     }
 
-    mesh.triangles = tris
-        .into_iter()
-        .map(|[i0, i1, i2]| GpuPolyTri { i0, i1, i2, _pad: 0 })
-        .collect();
+    #[inline]
+    fn eval_relief(&self, n: Vec3) -> f32 {
+        let smooth_max = |a: f32, b: f32, k: f32| -> f32 {
+            let h = (k - (a - b).abs()).max(0.0) / k;
+            a.max(b) + h * h * k * 0.25
+        };
 
-    mesh
+        // 4-octave planetary highland terrain: continental plateaus + ridged lunar mountain chains + rocky regolith
+        let s = self.noise_seed;
+        let n1 = lunar_noise3(n * 3.1 + Vec3::new(1.3, 2.7, 0.9), s);
+        let r2 = 1.0 - lunar_noise3(n * 7.4 + Vec3::new(4.1, -1.8, 3.2), s ^ 0x1357_9BDF).abs();
+        let r3 = 1.0 - lunar_noise3(n * 16.5 + Vec3::new(-2.9, 5.4, -4.1), s ^ 0x2468_ACE0).abs();
+        let n4 = lunar_noise3(n * 34.0 + Vec3::new(7.2, -6.1, 2.5), s ^ 0x55AA_33CC);
+
+        // Concentrate ridged mountain belts in highlands (n1 > 0) while leaving maria smoother
+        let highland_mask = ((n1 + 0.35) / 1.15).clamp(0.18, 1.0);
+        let mut disp = (n1 * 0.0115
+            + (r2 * r2 - 0.38) * 0.0085 * highland_mask
+            + (r3 * r3 - 0.38) * 0.0038 * highland_mask
+            + n4 * 0.0017)
+            * self.relief_scale;
+
+        let cell_idx = Self::cell_index(n);
+        for &ci in &self.cells[cell_idx] {
+            let c = &self.craters[ci as usize];
+            let cos_a = n.dot(c.dir).clamp(-1.0, 1.0);
+            if cos_a < c.cos_cutoff {
+                continue;
+            }
+            let ang = cos_a.acos();
+
+            // Subtle polygonal / rocky rim irregularity on medium & large craters
+            let eff_r = if c.rim_warp > 0.0 {
+                let freq = (1.9 / c.radius).clamp(7.0, 28.0);
+                let rw = lunar_noise3(n * freq + c.dir * 5.3, c.seed);
+                c.radius * (1.0 + rw * c.rim_warp)
+            } else {
+                c.radius
+            };
+            let d = ang / eff_r;
+            if d >= 1.85 {
+                continue;
+            }
+
+            if d < 1.0 {
+                let raw_bowl = (d * d - 1.0) * c.depth;
+                let flat_floor = -c.floor_flat * c.depth;
+                let mut bowl = smooth_max(raw_bowl, flat_floor, (c.depth * 0.20).max(1e-5));
+
+                // Terraced inner slump walls (2-3 crisp geological steps descending to the floor)
+                if c.terrace_amp > 0.0 && d > 0.56 && d < 0.98 {
+                    let wt = (d - 0.56) / 0.42;
+                    let env = (wt * std::f32::consts::PI).sin();
+                    bowl += (wt * TAU * 2.5).sin() * c.terrace_amp * env;
+                }
+
+                // Central rebound mountain peak (slightly irregular rocky spire)
+                if c.central_peak > 0.0 && d < 0.34 {
+                    let pk = (-((d / 0.13) * (d / 0.13))).exp();
+                    let p_mod = 0.85 + 0.30 * lunar_noise3(n * 42.0, c.seed ^ 0x7777);
+                    bowl += c.central_peak * pk * p_mod;
+                }
+
+                // Younger crater resurfaces older underlying rims inside its bowl
+                let d2 = d * d;
+                let erase = c.erase_strength * (1.0 - d2 * d2).clamp(0.0, 1.0);
+                disp = disp * (1.0 - erase) + bowl;
+            }
+
+            // Sharp asymmetric raised ejecta rim peaking at d = 1.0
+            if d > 0.72 && d < 1.82 {
+                let sigma = if d < 1.0 { 0.125 } else { 0.25 };
+                let t = (d - 1.0) / sigma;
+                let mut rim = c.rim_height * (-t * t).exp();
+
+                // Radial hummocky ejecta ridges & ray streaks extending beyond the rim
+                if c.ejecta_amp > 0.0 && d > 1.0 {
+                    let tang = n - c.dir * cos_a;
+                    let tlen = tang.length();
+                    if tlen > 1e-5 {
+                        let u_ray = tang / tlen;
+                        let rays = lunar_noise3(u_ray * 6.5 + c.dir * 3.1, c.seed ^ 0xBEEF);
+                        let falloff = ((1.82 - d) / 0.82).clamp(0.0, 1.0);
+                        rim += c.ejecta_amp * (0.35 + 0.65 * rays.max(0.0)) * falloff * falloff;
+                    }
+                }
+                disp += rim;
+            }
+        }
+
+        disp.clamp(self.clamp_min, self.clamp_max)
+    }
 }
 
-/// 5. High-Poly Watertight Cratered Moon (6-level subdivided icosphere = 81,920 tris, 40,962 verts)
-///    Multi-scale lunar impact basins, parabolic crater bowls, raised ejecta rims, central peaks,
-///    and rocky highland regolith micro-relief.
+/// 5. Infinite-Resolution Analytic Planetary Cratered Moon
+///    In `SparseVoxelPipeline`, sculpted per-voxel on GPU with 850 power-law craters (zero hexagons
+///    at any scale 1x..53x+!). Retains a fast subdiv-5 watertight poly fallback for dense tests.
 pub fn build_cratered_moon() -> PolyMesh {
-    let phi = (1.0 + 5.0f32.sqrt()) * 0.5;
-    let mut verts: Vec<Vec3> = vec![
-        Vec3::new(-1.0, phi, 0.0),
-        Vec3::new(1.0, phi, 0.0),
-        Vec3::new(-1.0, -phi, 0.0),
-        Vec3::new(1.0, -phi, 0.0),
-        Vec3::new(0.0, -1.0, phi),
-        Vec3::new(0.0, 1.0, phi),
-        Vec3::new(0.0, -1.0, -phi),
-        Vec3::new(0.0, 1.0, -phi),
-        Vec3::new(phi, 0.0, -1.0),
-        Vec3::new(phi, 0.0, 1.0),
-        Vec3::new(-phi, 0.0, -1.0),
-        Vec3::new(-phi, 0.0, 1.0),
-    ]
-    .into_iter()
-    .map(|v| v.normalize())
-    .collect();
-
-    let mut tris: Vec<[u32; 3]> = vec![
-        [0, 11, 5],
-        [0, 5, 1],
-        [0, 1, 7],
-        [0, 7, 10],
-        [0, 10, 11],
-        [1, 5, 9],
-        [5, 11, 4],
-        [11, 10, 2],
-        [10, 7, 6],
-        [7, 1, 8],
-        [3, 9, 4],
-        [3, 4, 2],
-        [3, 2, 6],
-        [3, 6, 8],
-        [3, 8, 9],
-        [4, 9, 5],
-        [2, 4, 11],
-        [6, 2, 10],
-        [8, 6, 7],
-        [9, 8, 1],
-    ];
-
-    // 6 subdivisions -> 20 * 4^6 = 81,920 triangles, 40,962 vertices!
-    for _ in 0..6 {
-        let mut midpoint_cache: HashMap<(u32, u32), u32> = HashMap::with_capacity(tris.len() * 2);
-        let mut next_tris = Vec::with_capacity(tris.len() * 4);
-
-        let mut get_mid = |a: u32, b: u32, verts: &mut Vec<Vec3>| -> u32 {
-            let key = if a < b { (a, b) } else { (b, a) };
-            if let Some(&idx) = midpoint_cache.get(&key) {
-                return idx;
-            }
-            let mid = (verts[a as usize] + verts[b as usize]).normalize();
-            let idx = verts.len() as u32;
-            verts.push(mid);
-            midpoint_cache.insert(key, idx);
-            idx
-        };
-
-        for [a, b, c] in tris {
-            let ab = get_mid(a, b, &mut verts);
-            let bc = get_mid(b, c, &mut verts);
-            let ca = get_mid(c, a, &mut verts);
-            next_tris.push([a, ab, ca]);
-            next_tris.push([b, bc, ab]);
-            next_tris.push([c, ca, bc]);
-            next_tris.push([ab, bc, ca]);
-        }
-        tris = next_tris;
-    }
-
-    #[derive(Clone, Copy)]
-    struct Crater {
-        dir: Vec3,
-        radius: f32,      // angular radius in radians
-        depth: f32,       // bowl depth
-        rim_height: f32,  // raised ejecta rim height
-        floor_flat: f32,  // flat floor clamp in [0, 1] (smaller = flatter maria floor)
-        central_peak: f32,
-    }
+    let (verts, tris) = build_icosphere_geometry(5);
 
     // Deterministic xorshift RNG for reproducible, natural lunar crater catalog
-    let mut seed: u64 = 0x4C55_4E41_525F_3131; // "LUNAR_11"
+    let mut seed: u64 = 0x4C55_4E41_525F_3232; // "LUNAR_22"
     let mut next_f32 = || -> f32 {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
         ((seed >> 40) as f32) / ((1u32 << 24) as f32)
     };
-    let mut rand_unit_vec = |rng: &mut dyn FnMut() -> f32| -> Vec3 {
-        let z = rng() * 2.0 - 1.0;
-        let a = rng() * TAU;
-        let r = (1.0 - z * z).max(0.0).sqrt();
-        Vec3::new(r * a.cos(), z, r * a.sin())
-    };
 
-    let mut craters = Vec::with_capacity(260);
+    // 4 maria + 24 complex terraced craters + 110 medium + 302 small + 660 micro = 1,100 craters!
+    let catalog = LunarCatalog::generate(
+        [4, 24, 110, 302, 660],
+        1.15,
+        -0.085,
+        0.072,
+        0x4C55_4E41,
+        &mut next_f32,
+    );
 
-    // 1) 6 Giant Impact Basins / Maria (Tycho/Clavius/Aitken scale, with dramatic rims & flat floors)
-    let basin_dirs = [
-        Vec3::new(0.75, 0.35, 0.56).normalize(),
-        Vec3::new(-0.68, 0.42, 0.60).normalize(),
-        Vec3::new(0.20, -0.78, 0.59).normalize(),
-        Vec3::new(-0.35, -0.30, -0.89).normalize(),
-        Vec3::new(0.62, -0.25, -0.74).normalize(),
-        Vec3::new(-0.82, -0.45, -0.35).normalize(),
-    ];
-    for (i, &dir) in basin_dirs.iter().enumerate() {
-        let radius = 0.34 + next_f32() * 0.16;
-        craters.push(Crater {
-            dir,
-            radius,
-            depth: 0.085 + next_f32() * 0.030,
-            rim_height: 0.042 + next_f32() * 0.016,
-            floor_flat: 0.55 + next_f32() * 0.15,
-            central_peak: if i % 2 == 0 { 0.048 } else { 0.0 },
-        });
-    }
-
-    // 2) 26 Major Craters (crisp deep bowls, sharp rims, many with central impact peaks)
-    for i in 0..26 {
-        let dir = rand_unit_vec(&mut next_f32);
-        let radius = 0.13 + next_f32() * 0.14;
-        craters.push(Crater {
-            dir,
-            radius,
-            depth: 0.055 + (radius * 0.18),
-            rim_height: 0.026 + (radius * 0.10),
-            floor_flat: 0.72 + next_f32() * 0.18,
-            central_peak: if radius > 0.19 && i % 2 == 0 {
-                0.032
-            } else {
-                0.0
-            },
-        });
-    }
-
-    // 3) 68 Medium Craters (overlapping craters & terraced rims)
-    for _ in 0..68 {
-        let dir = rand_unit_vec(&mut next_f32);
-        let radius = 0.058 + next_f32() * 0.068;
-        craters.push(Crater {
-            dir,
-            radius,
-            depth: 0.028 + radius * 0.24,
-            rim_height: 0.013 + radius * 0.12,
-            floor_flat: 0.85,
-            central_peak: 0.0,
-        });
-    }
-
-    // 4) 160 Small Micro-Craters (fine pockmarks visible up close and when scaled up with +)
-    for _ in 0..160 {
-        let dir = rand_unit_vec(&mut next_f32);
-        let radius = 0.024 + next_f32() * 0.032;
-        craters.push(Crater {
-            dir,
-            radius,
-            depth: 0.012 + radius * 0.28,
-            rim_height: 0.006 + radius * 0.13,
-            floor_flat: 0.92,
-            central_peak: 0.0,
-        });
-    }
-
-    // Smooth maximum helper so flat basin floors blend smoothly into crater walls
-    let smooth_max = |a: f32, b: f32, k: f32| -> f32 {
-        let h = (k - (a - b).abs()).max(0.0) / k;
-        a.max(b) + h * h * k * 0.25
-    };
-
-    // Evaluate full multi-scale lunar topography in parallel across all 40,962 vertices
     let gpu_verts: Vec<GpuPolyVertex> = verts
         .par_iter()
         .map(|&n| {
-            // Subtle multi-octave highland ridge & regolith roughness
-            let ridge1 = (n.x * 3.1 + n.y * 2.4).sin() * (n.z * 3.5 - n.x * 1.9).cos() * 0.024;
-            let ridge2 =
-                (n.y * 7.3 - n.z * 6.1).sin() * (n.x * 8.2 + n.y * 5.7).cos() * 0.011;
-            let ridge3 =
-                (n.x * 16.5 + n.z * 14.3).sin() * (n.y * 17.1 - n.x * 13.7).cos() * 0.0045;
-            let mut disp = ridge1 + ridge2 + ridge3;
-
-            for c in &craters {
-                let cos_a = n.dot(c.dir).clamp(-1.0, 1.0);
-                // Fast angular cutoff: skip craters further than 1.65 * radius away
-                let max_ang = c.radius * 1.65;
-                if cos_a < max_ang.cos() {
-                    continue;
-                }
-                let ang = cos_a.acos();
-                let d = ang / c.radius;
-
-                // Parabolic crater bowl with smooth flat floor
-                if d < 1.0 {
-                    let raw_bowl = (d * d - 1.0) * c.depth;
-                    let flat_floor = -c.floor_flat * c.depth;
-                    disp += smooth_max(raw_bowl, flat_floor, c.depth * 0.22);
-
-                    // Central impact rebound peak
-                    if c.central_peak > 0.0 && d < 0.35 {
-                        let pk = (-((d / 0.14) * (d / 0.14))).exp();
-                        disp += c.central_peak * pk;
-                    }
-                }
-
-                // Crisp raised ejecta rim peaking at d = 1.0
-                if d > 0.65 && d < 1.65 {
-                    let t = (d - 1.0) / if d < 1.0 { 0.16 } else { 0.26 };
-                    disp += c.rim_height * (-t * t).exp();
-                }
-            }
-
-            let disp_clamped = disp.clamp(-0.22, 0.16);
-            let r = 0.88 + disp_clamped;
+            let disp = catalog.eval_relief(n);
+            let r = 0.88 * (1.0 + disp);
             let p = n * r;
             GpuPolyVertex {
-                pos: [p.x, p.y, p.z, disp_clamped],
+                pos: [p.x, p.y, p.z, disp],
                 morph: [n.x, n.y, n.z, 1.0],
             }
         })
@@ -982,6 +1391,9 @@ pub fn build_cratered_moon() -> PolyMesh {
         .into_iter()
         .map(|[i0, i1, i2]| GpuPolyTri { i0, i1, i2, _pad: 0 })
         .collect();
+    mesh.analytic_skip_tris = mesh.triangles.len() as u32;
+    mesh.lunar_craters = catalog.to_gpu();
+    mesh.lunar_crater_split = mesh.lunar_craters.len() as u32;
 
     mesh
 }
@@ -1161,55 +1573,33 @@ pub fn build_moon_collision() -> PolyMesh {
         (best_id, d2 - d1)
     };
 
-    // Helper: realistic planetary-scale moon (smooth spherical silhouette, shallow crisp craters & broad maria!)
-    // Returns its generated crater list so detaching tectonic plates share the exact same outer lunar relief!
+    // Helper: realistic planetary-scale moon powered by `LunarCatalog` (compact terraced craters,
+    // central peaks, ejecta rays, overlapping micro-pockmarks & 4-octave ridged highland mountains).
     let append_planetary_moon = |mesh: &mut PolyMesh,
                                  subdivs: usize,
                                  base_r: f32,
                                  part_id: f32,
-                                 crater_count: usize,
+                                 counts: [usize; 5],
+                                 relief_scale: f32,
+                                 noise_seed: u32,
                                  rng: &mut dyn FnMut() -> f32|
-     -> Vec<(Vec3, f32, f32, f32)> {
+     -> LunarCatalog {
         let (unit_verts, tris) = build_icosphere_geometry(subdivs);
-
-        let mut craters: Vec<(Vec3, f32, f32, f32)> = Vec::with_capacity(crater_count);
-        for i in 0..crater_count {
-            let z = rng() * 2.0 - 1.0;
-            let a = rng() * TAU;
-            let r_xy = (1.0 - z * z).max(0.0).sqrt();
-            let dir = Vec3::new(r_xy * a.cos(), z, r_xy * a.sin());
-            // Planetary proportions: broad shallow maria basins + fine crisp craters (not potato-lumpy!)
-            let (rad, depth, rim) = if i < 6 {
-                (0.32 + rng() * 0.22, 0.036, 0.018)
-            } else if i < 28 {
-                (0.10 + rng() * 0.11, 0.028, 0.013)
-            } else {
-                (0.032 + rng() * 0.052, 0.015, 0.007)
-            };
-            craters.push((dir, rad, depth, rim));
-        }
+        let catalog = LunarCatalog::generate(
+            counts,
+            relief_scale,
+            -0.068,
+            0.056,
+            noise_seed,
+            rng,
+        );
 
         let base_v = mesh.vertices.len() as u32;
         let gpu_verts: Vec<GpuPolyVertex> = unit_verts
             .par_iter()
             .map(|&n| {
-                let mut disp = (n.x * 3.8 + n.y * 2.9).sin() * (n.z * 3.4 - n.x * 2.5).cos() * 0.010
-                    + (n.y * 9.2 - n.z * 7.4).sin() * (n.x * 8.6 + n.y * 6.8).cos() * 0.0045;
-                for &(cdir, crad, cdepth, crim) in &craters {
-                    let cos_a = n.dot(cdir).clamp(-1.0, 1.0);
-                    if cos_a < (crad * 1.55).cos() {
-                        continue;
-                    }
-                    let d = cos_a.acos() / crad;
-                    if d < 1.0 {
-                        disp += ((d * d - 1.0) * cdepth).max(-0.72 * cdepth);
-                    }
-                    if d > 0.70 && d < 1.55 {
-                        let t = (d - 1.0) / if d < 1.0 { 0.14 } else { 0.24 };
-                        disp += crim * (-t * t).exp();
-                    }
-                }
-                let r = base_r * (1.0 + disp.clamp(-0.08, 0.06));
+                let disp = catalog.eval_relief(n);
+                let r = base_r * (1.0 + disp);
                 let p = n * r;
                 GpuPolyVertex {
                     pos: [p.x, p.y, p.z, part_id],
@@ -1227,23 +1617,38 @@ pub fn build_moon_collision() -> PolyMesh {
                 _pad: 0,
             });
         }
-        craters
+        catalog
     };
 
-    // 1. Primary Planetary Moon A (part_id = 0, subdiv 6 = 81,920 tris, r = 0.34)
-    //    High-res tessellation enables razor-sharp 3D carved tectonic chasms & vertical fracture cliffs!
-    let moon_a_craters = append_planetary_moon(&mut mesh, 6, 0.34, 0.0, 96, &mut next_f32);
+    // 1. Primary Planetary Moon A (part_id = 0, r = 0.34)
+    //    In `SparseVoxelPipeline`, sculpted per-voxel analytically on GPU with 720 crisp circular craters
+    //    (subdiv-5 mesh retained only as fast watertight fallback for dense tests).
+    let moon_a_catalog = append_planetary_moon(
+        &mut mesh,
+        5,
+        0.34,
+        0.0,
+        [3, 22, 98, 277, 560],
+        0.92,
+        0x4D4F_4F4E,
+        &mut next_f32,
+    );
 
-    // 2. Impactor Planetary Moon B (part_id = 1, subdiv 6 = 81,920 tris, r = 0.20)
-    //    Full high-res tessellation eliminates hexagonal crater faceting at any zoom magnification
-    //    and enables razor-sharp shattered cross-section & deep tectonic fissure cliffs!
-    let _ = append_planetary_moon(&mut mesh, 6, 0.20, 1.0, 72, &mut next_f32);
+    // 2. Impactor Planetary Moon B (part_id = 1, r = 0.20)
+    //    Sculpted per-voxel analytically on GPU with 460 crisp circular craters (zero hexagons at any zoom!).
+    let moon_b_catalog = append_planetary_moon(
+        &mut mesh,
+        5,
+        0.20,
+        1.0,
+        [2, 14, 58, 156, 230],
+        1.02,
+        0x5448_4549,
+        &mut next_f32,
+    );
 
     // 2b. TWO HERO DETACHING TECTONIC CRUST PLATES (pid = 342 & pid = 343):
-    //     Watertight extruded spherical continental slabs cut directly from Moon A's exact jagged
-    //     Voronoi plate cells (Seed 1 & Seed 2) with cratered outer crust, jagged vertical cliff
-    //     edges, and rough fractured basalt underside (r_bot = 0.292 -> zero overlap with Moon A's
-    //     0.256 recessed magma basin!).
+    //     Sculpted per-voxel analytically on GPU in `SparseVoxelPipeline` (subdiv-5 watertight fallback for dense).
     {
         let (plate_uv, plate_tris) = build_icosphere_geometry(5);
         for &(target_plate, plate_pid) in &[(1usize, 342.0f32), (2usize, 343.0f32)] {
@@ -1277,25 +1682,10 @@ pub fn build_moon_collision() -> PolyMesh {
                     return (t_i, b_i);
                 }
                 let n = plate_uv[orig_idx as usize];
-                // Match Moon A's exact cratered outer surface relief
-                let mut disp = (n.x * 3.8 + n.y * 2.9).sin() * (n.z * 3.4 - n.x * 2.5).cos() * 0.010
-                    + (n.y * 9.2 - n.z * 7.4).sin() * (n.x * 8.6 + n.y * 6.8).cos() * 0.0045;
-                for &(cdir, crad, cdepth, crim) in &moon_a_craters {
-                    let cos_a = n.dot(cdir).clamp(-1.0, 1.0);
-                    if cos_a < (crad * 1.55).cos() {
-                        continue;
-                    }
-                    let d = cos_a.acos() / crad;
-                    if d < 1.0 {
-                        disp += ((d * d - 1.0) * cdepth).max(-0.72 * cdepth);
-                    }
-                    if d > 0.70 && d < 1.55 {
-                        let t = (d - 1.0) / if d < 1.0 { 0.14 } else { 0.24 };
-                        disp += crim * (-t * t).exp();
-                    }
-                }
-                let r_top = 0.342 * (1.0 + disp.clamp(-0.08, 0.06));
-                // Rough fractured jagged mantle underside at r_bot ~ 0.292..0.308 (thick solid continental crust!)
+                // Match Moon A's exact planetary crater & highland relief
+                let disp = moon_a_catalog.eval_relief(n);
+                let r_top = 0.342 * (1.0 + disp);
+                // Rough fractured jagged mantle underside at r_bot ~ 0.288..0.304 (strictly below r_top!)
                 let rough = tri_wave(n * 6.5 + Vec3::splat(target_plate as f32 * 0.37)).x * 0.008;
                 let r_bot = 0.294 + rough;
 
@@ -1340,6 +1730,14 @@ pub fn build_moon_collision() -> PolyMesh {
             }
         }
     }
+
+    // All triangles pushed so far (Moon A + Moon B + Hero Plates #1/#2) are sculpted per-voxel
+    // analytically in `SparseVoxelPipeline`; everything after this (station + 340 rocks) stays polygonal!
+    mesh.analytic_skip_tris = mesh.triangles.len() as u32;
+    let mut gpu_craters = moon_a_catalog.to_gpu();
+    mesh.lunar_crater_split = gpu_craters.len() as u32;
+    gpu_craters.extend(moon_b_catalog.to_gpu());
+    mesh.lunar_craters = gpu_craters;
 
     // 2c. TINY ORBITAL SPACE STATION (pid = 344) orbiting Moon A for monumental planetary scale!
     //     10x smaller human-scale ISS / Lunar Gateway silhouette (wingspan ~0.0095 vs Moon A diam 0.68!):
@@ -1705,13 +2103,15 @@ pub fn load_obj_mesh(path: &str) -> Result<PolyMesh, String> {
 
 pub fn build_preset_mesh(preset: PolyModelPreset) -> PolyMesh {
     match preset {
-        PolyModelPreset::TrefoilKnot => build_trefoil_knot(),
-        PolyModelPreset::Starfighter => build_starfighter(),
-        PolyModelPreset::WalkingMech => build_walking_mech(),
-        PolyModelPreset::MorphPolyhedron => build_morph_polyhedron(),
         PolyModelPreset::CrateredMoon => build_cratered_moon(),
         PolyModelPreset::MoonCollision => build_moon_collision(),
-        PolyModelPreset::CustomObj => build_trefoil_knot(),
+        PolyModelPreset::MoonSandbox => {
+            let mut m = build_moon_collision();
+            m.name = "Two-Moon Interactive Sandbox".to_string();
+            m.preset = PolyModelPreset::MoonSandbox;
+            m
+        }
+        PolyModelPreset::CustomObj => build_cratered_moon(),
     }
 }
 
@@ -1728,6 +2128,13 @@ pub struct MeshVoxelizerAnimation {
 
     vertex_buffer: Subbuffer<[GpuPolyVertex]>,
     tri_buffer: Subbuffer<[GpuPolyTri]>,
+    lunar_craters_buffer: Subbuffer<[GpuLunarCrater]>,
+    lunar_crater_count_a: u32,
+    lunar_crater_count_b: u32,
+    analytic_skip_tris: u32,
+    sandbox_buffer: Subbuffer<SandboxGpuData>,
+    dummy_u32_buffer: Subbuffer<[u32]>,
+    dummy_uvec4_buffer: Subbuffer<[[u32; 4]]>,
     tri_count: u32,
     vert_count: u32,
     mesh_name: String,
@@ -1768,6 +2175,52 @@ impl MeshVoxelizerAnimation {
         ));
 
         let (vertex_buffer, tri_buffer) = Self::upload_mesh_buffers(&memory_allocator, initial_mesh);
+        let (lunar_craters_buffer, lunar_crater_count_a, lunar_crater_count_b) =
+            Self::upload_lunar_craters(&memory_allocator, initial_mesh);
+        let sandbox_buffer = Buffer::from_data(
+            memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::UNIFORM_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            SandboxGpuData::default(),
+        )
+        .expect("Failed to create sandbox uniform buffer");
+
+        let dummy_u32_buffer = Buffer::from_iter(
+            memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::STORAGE_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            [0u32; 16],
+        )
+        .expect("Failed to create dummy u32 buffer");
+
+        let dummy_uvec4_buffer = Buffer::from_iter(
+            memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::STORAGE_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            [[0u32; 4]; 4],
+        )
+        .expect("Failed to create dummy uvec4 buffer");
 
         Self {
             device,
@@ -1779,6 +2232,13 @@ impl MeshVoxelizerAnimation {
             voxelize_pipeline,
             vertex_buffer,
             tri_buffer,
+            lunar_craters_buffer,
+            lunar_crater_count_a,
+            lunar_crater_count_b,
+            analytic_skip_tris: initial_mesh.analytic_skip_tris,
+            sandbox_buffer,
+            dummy_u32_buffer,
+            dummy_uvec4_buffer,
             tri_count: initial_mesh.triangles.len() as u32,
             vert_count: initial_mesh.vertices.len() as u32,
             mesh_name: initial_mesh.name.clone(),
@@ -1849,16 +2309,65 @@ impl MeshVoxelizerAnimation {
         (vertex_buffer, tri_buffer)
     }
 
+    fn upload_lunar_craters(
+        allocator: &Arc<StandardMemoryAllocator>,
+        mesh: &PolyMesh,
+    ) -> (Subbuffer<[GpuLunarCrater]>, u32, u32) {
+        let count_a = mesh.lunar_crater_split.min(mesh.lunar_craters.len() as u32);
+        let count_b = (mesh.lunar_craters.len() as u32).saturating_sub(count_a);
+        let data: Vec<GpuLunarCrater> = if mesh.lunar_craters.is_empty() {
+            vec![GpuLunarCrater::default()]
+        } else {
+            mesh.lunar_craters.clone()
+        };
+        let buf = Buffer::from_iter(
+            allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::STORAGE_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            data,
+        )
+        .expect("Failed to create GPU lunar craters buffer");
+        (buf, count_a, count_b)
+    }
+
     pub fn set_mesh(&mut self, mesh: &PolyMesh) {
         let (vb, tb) = Self::upload_mesh_buffers(&self.memory_allocator, mesh);
+        let (cb, ca, cb_n) = Self::upload_lunar_craters(&self.memory_allocator, mesh);
         self.vertex_buffer = vb;
         self.tri_buffer = tb;
+        self.lunar_craters_buffer = cb;
+        self.lunar_crater_count_a = ca;
+        self.lunar_crater_count_b = cb_n;
+        self.analytic_skip_tris = mesh.analytic_skip_tris;
         self.tri_count = mesh.triangles.len() as u32;
         self.vert_count = mesh.vertices.len() as u32;
         self.mesh_name = mesh.name.clone();
         self.preset = mesh.preset;
         self.mesh_generation += 1;
         self.cached_vox_ds = None;
+    }
+
+    pub fn analytic_skip_tris(&self) -> u32 {
+        self.analytic_skip_tris
+    }
+
+    pub fn lunar_craters_buffer(&self) -> &Subbuffer<[GpuLunarCrater]> {
+        &self.lunar_craters_buffer
+    }
+
+    pub fn lunar_crater_counts(&self) -> (u32, u32) {
+        (self.lunar_crater_count_a, self.lunar_crater_count_b)
+    }
+
+    pub fn compute_model_matrix_glam(&self, dims: &WorldDimensions, time: f32) -> Mat4 {
+        self.compute_model_matrix(dims, time)
     }
 
     pub fn mesh_name(&self) -> &str {
@@ -1871,6 +2380,30 @@ impl MeshVoxelizerAnimation {
 
     pub fn vert_count(&self) -> u32 {
         self.vert_count
+    }
+
+    pub fn mesh_generation(&self) -> u64 {
+        self.mesh_generation
+    }
+
+    pub fn voxelize_pipeline(&self) -> &Arc<ComputePipeline> {
+        &self.voxelize_pipeline
+    }
+
+    pub fn vertex_buffer(&self) -> &Subbuffer<[GpuPolyVertex]> {
+        &self.vertex_buffer
+    }
+
+    pub fn tri_buffer(&self) -> &Subbuffer<[GpuPolyTri]> {
+        &self.tri_buffer
+    }
+
+    pub fn sandbox_buffer(&self) -> &Subbuffer<SandboxGpuData> {
+        &self.sandbox_buffer
+    }
+
+    pub fn compute_model_matrix_array(&self, dims: &WorldDimensions, time: f32) -> [[f32; 4]; 4] {
+        self.compute_model_matrix(dims, time).to_cols_array_2d()
     }
 
     pub fn preset(&self) -> PolyModelPreset {
@@ -1889,6 +2422,26 @@ impl MeshVoxelizerAnimation {
     /// so auto-expanding the chunk grid prevents any clipping while growing the model).
     pub fn set_radius_voxels(&mut self, radius: Option<f32>) {
         self.explicit_radius_voxels = radius.map(|r| r.max(8.0));
+    }
+
+    /// Update the live interactive sandbox GPU uniform buffer (zero reallocation!).
+    pub fn set_sandbox_data(&self, data: &SandboxGpuData) {
+        if let Ok(mut guard) = self.sandbox_buffer.write() {
+            *guard = *data;
+        }
+    }
+
+    /// Return current `(grid_center_voxels, scale_voxels)` for 1:1 Sandbox mouse ray-picking.
+    pub fn sandbox_grid_transform(&self, dims: &WorldDimensions) -> (Vec3, f32) {
+        let wx = (dims.size_x * 32) as f32;
+        let wy = (dims.size_y * 32) as f32;
+        let wz = (dims.size_z * 32) as f32;
+        let min_dim = wx.min(wy).min(wz);
+        let scale_vox = match self.explicit_radius_voxels {
+            Some(r) => r.max(8.0),
+            None => (min_dim * 0.34 * self.scale_mul).max(8.0),
+        };
+        (Vec3::new(wx * 0.5, wy * 0.5, wz * 0.5), scale_vox)
     }
 
     /// Compute exact 3D voxel-space positions of the Moon Collision impact crater, Moon A center,
@@ -1991,43 +2544,6 @@ impl MeshVoxelizerAnimation {
         let bob_amp = ((wy * 0.5 - scale * 1.22 - 6.0).max(0.0)) * 0.35;
 
         let (pos, rot) = match self.preset {
-            PolyModelPreset::Starfighter => {
-                // Smooth figure-8 flight path with realistic banking & pitch along velocity tangent
-                let s = time * 0.85;
-                let px = wx * 0.5 + (s).sin() * orbit_x;
-                let pz = wz * 0.5 + (s * 2.0).sin() * 0.5 * orbit_z;
-                let py = center_y + (s * 1.5).cos() * bob_amp;
-
-                let vx = (s).cos() * orbit_x;
-                let vz = (s * 2.0).cos() * orbit_z;
-                let vy = -(s * 1.5).sin() * bob_amp * 1.5;
-
-                let yaw = vx.atan2(vz);
-                let horiz = (vx * vx + vz * vz).sqrt().max(1.0);
-                let pitch = (-vy / horiz).clamp(-0.45, 0.45);
-                let bank = -(s * 2.0).sin() * 0.55;
-                let q = Quat::from_rotation_y(yaw)
-                    * Quat::from_rotation_x(pitch)
-                    * Quat::from_rotation_z(bank);
-                (Vec3::new(px, py, pz), q)
-            }
-            PolyModelPreset::WalkingMech => {
-                // Strides upright around a circular patrol path, facing direction of travel
-                let angle = time * 0.55;
-                let r_x = orbit_x * 0.72;
-                let r_z = orbit_z * 0.72;
-                let px = wx * 0.5 + angle.cos() * r_x;
-                let pz = wz * 0.5 + angle.sin() * r_z;
-                // Keep feet cleanly above the studio floor
-                let py = (scale * 1.02 + 6.0).min(center_y);
-
-                let vx = -angle.sin() * r_x;
-                let vz = angle.cos() * r_z;
-                let yaw = vx.atan2(vz);
-                let lean = 0.08 * (time * 3.6).sin();
-                let q = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(lean);
-                (Vec3::new(px, py, pz), q)
-            }
             PolyModelPreset::CrateredMoon => {
                 // Slow planetary spin on a 23-degree tilted axis + gentle orbital float
                 // so every crater rim, bowl, and central peak catches raking studio shadows
@@ -2047,8 +2563,12 @@ impl MeshVoxelizerAnimation {
                 let q = Quat::from_rotation_y(time * 0.065) * Quat::from_rotation_x(0.11);
                 (Vec3::new(px, py, pz), q)
             }
-            _ => {
-                // Trefoil Knot, Morph Crystal, Custom OBJ: graceful orbit + 3-axis tumbling rotation
+            PolyModelPreset::MoonSandbox => {
+                // Fixed world-aligned frame so sandbox picking stays crisp and exact!
+                (Vec3::new(wx * 0.5, wy * 0.5, wz * 0.5), Quat::IDENTITY)
+            }
+            PolyModelPreset::CustomObj => {
+                // Custom OBJ: graceful orbit + 3-axis tumbling rotation
                 let px = wx * 0.5 + (time * 0.65).cos() * orbit_x * 0.65;
                 let pz = wz * 0.5 + (time * 0.52).sin() * orbit_z * 0.65;
                 let py = center_y + (time * 0.95).sin() * bob_amp;
@@ -2104,6 +2624,13 @@ impl MeshVoxelizerAnimation {
                         WriteDescriptorSet::buffer(0, chunks_buffer.clone()),
                         WriteDescriptorSet::buffer(1, self.vertex_buffer.clone()),
                         WriteDescriptorSet::buffer(2, self.tri_buffer.clone()),
+                        WriteDescriptorSet::buffer(3, self.sandbox_buffer.clone()),
+                        WriteDescriptorSet::buffer(4, self.dummy_u32_buffer.clone()),
+                        WriteDescriptorSet::buffer(5, self.dummy_uvec4_buffer.clone()),
+                        WriteDescriptorSet::buffer(6, self.dummy_uvec4_buffer.clone()),
+                        WriteDescriptorSet::buffer(7, self.dummy_u32_buffer.clone()),
+                        WriteDescriptorSet::buffer(8, self.dummy_u32_buffer.clone()),
+                        WriteDescriptorSet::buffer(9, self.dummy_u32_buffer.clone()),
                     ],
                     [],
                 )
@@ -2175,6 +2702,8 @@ impl MeshVoxelizerAnimation {
                     deform_mode: self.preset.deform_mode(),
                     time,
                     deform_amount: if deform_enabled { 1.0 } else { 0.0 },
+                    sparse_mode: 0,
+                    max_pool_slots: 0,
                 },
             )
             .unwrap();
@@ -2218,18 +2747,22 @@ mod tests {
         );
 
         let presets = [
-            PolyModelPreset::TrefoilKnot,
-            PolyModelPreset::Starfighter,
-            PolyModelPreset::WalkingMech,
-            PolyModelPreset::MorphPolyhedron,
             PolyModelPreset::CrateredMoon,
             PolyModelPreset::MoonCollision,
+            PolyModelPreset::MoonSandbox,
         ];
 
         for preset in presets {
             let mesh = build_preset_mesh(preset);
             assert!(!mesh.vertices.is_empty());
             assert!(!mesh.triangles.is_empty());
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .all(|v| v.pos.iter().all(|x| x.is_finite()) && v.morph.iter().all(|x| x.is_finite())),
+                "{:?} produced non-finite vertex attributes!",
+                preset
+            );
             let mut vox = MeshVoxelizerAnimation::new(
                 vk.device.clone(),
                 vk.queue.clone(),
@@ -2237,9 +2770,39 @@ mod tests {
                 &mesh,
             );
             let chunks_buf = pipeline.chunks_buffer().clone();
+            let mut sandbox_state = MoonSandboxState::new();
 
             // Check multiple animated timestamps (including delamination at t=6.8 and late boundary exit at t=12.5, 16.5!)
             for &t in &[0.0f32, 0.9, 2.3, 4.7, 6.8, 12.5, 16.5] {
+                if preset == PolyModelPreset::MoonSandbox {
+                    if t > 2.0 && !sandbox_state.has_impacted {
+                        // Simulate a player flinging Moon B straight into Moon A!
+                        sandbox_state.vel_b = Vec3::new(-0.55, -0.05, 0.0);
+                        for _ in 0..80 {
+                            sandbox_state.step(0.03);
+                        }
+                        assert!(
+                            sandbox_state.has_impacted,
+                            "MoonSandbox fling should trigger real collision!"
+                        );
+                    } else if sandbox_state.has_impacted && sandbox_state.impact_count == 1 && t > 10.0 {
+                        // Simulate a SECOND fling to verify repeated impacts explode cleanly too!
+                        let dir = (sandbox_state.pos_a - sandbox_state.pos_b).normalize();
+                        sandbox_state.vel_b = dir * 0.75;
+                        for _ in 0..80 {
+                            sandbox_state.step(0.03);
+                        }
+                        assert!(
+                            sandbox_state.impact_count >= 2,
+                            "Second MoonSandbox fling should trigger a new explosion!"
+                        );
+                    } else if sandbox_state.has_impacted {
+                        for _ in 0..25 {
+                            sandbox_state.step(0.04);
+                        }
+                    }
+                    vox.set_sandbox_data(&sandbox_state.to_gpu());
+                }
                 vox.update_gpu(&chunks_buf, &dims, t, true, true, false);
                 let raw = pipeline.readback_raw_chunks(&dims);
 
@@ -2297,7 +2860,8 @@ mod tests {
             vox.update_gpu(big_pipe.chunks_buffer(), &big_dims, 1.7, true, true, false);
             let raw_big = big_pipe.readback_raw_chunks(&big_dims);
             let top_cy = big_dims.size_y - 1;
-            let mut clipped = 0u64;
+            let mut clipped_faces = [0u64; 6];
+            let mut first_clip: Option<(usize, usize, usize)> = None;
             for cx in 0..big_dims.size_x {
                 for cy in 0..big_dims.size_y {
                     for cz in 0..big_dims.size_z {
@@ -2305,52 +2869,71 @@ mod tests {
                         if cy == top_cy {
                             for col in 0..1024 {
                                 if (raw_big[c_off + col] & 0x8000_0000u32) != 0 {
-                                    clipped += 1;
+                                    clipped_faces[0] += 1;
+                                    if first_clip.is_none() {
+                                        first_clip = Some((cx * 32 + (col % 32), top_cy * 32 + 31, cz * 32 + (col / 32)));
+                                    }
                                 }
                             }
                         }
                         if cy == 0 {
                             for col in 0..1024 {
                                 if (raw_big[c_off + col] & 1u32) != 0 {
-                                    clipped += 1;
+                                    clipped_faces[1] += 1;
+                                    if first_clip.is_none() {
+                                        first_clip = Some((cx * 32 + (col % 32), 0, cz * 32 + (col / 32)));
+                                    }
                                 }
                             }
                         }
                         if cx == 0 {
                             for lz in 0..32 {
                                 if raw_big[c_off + lz * 32] != 0 {
-                                    clipped += 1;
+                                    clipped_faces[2] += 1;
+                                    if first_clip.is_none() {
+                                        first_clip = Some((0, cy * 32, cz * 32 + lz));
+                                    }
                                 }
                             }
                         }
                         if cx == big_dims.size_x - 1 {
                             for lz in 0..32 {
                                 if raw_big[c_off + 31 + lz * 32] != 0 {
-                                    clipped += 1;
+                                    clipped_faces[3] += 1;
+                                    if first_clip.is_none() {
+                                        first_clip = Some((big_dims.size_x * 32 - 1, cy * 32, cz * 32 + lz));
+                                    }
                                 }
                             }
                         }
                         if cz == 0 {
                             for lx in 0..32 {
                                 if raw_big[c_off + lx] != 0 {
-                                    clipped += 1;
+                                    clipped_faces[4] += 1;
+                                    if first_clip.is_none() {
+                                        first_clip = Some((cx * 32 + lx, cy * 32, 0));
+                                    }
                                 }
                             }
                         }
                         if cz == big_dims.size_z - 1 {
                             for lx in 0..32 {
                                 if raw_big[c_off + lx + 31 * 32] != 0 {
-                                    clipped += 1;
+                                    clipped_faces[5] += 1;
+                                    if first_clip.is_none() {
+                                        first_clip = Some((cx * 32 + lx, cy * 32, big_dims.size_z * 32 - 1));
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            let clipped: u64 = clipped_faces.iter().sum();
             assert_eq!(
                 clipped, 0,
-                "{:?} at radius={} clipped {} boundary voxels in {}x{}x{}!",
-                preset, big_radius, clipped, big_xz, big_y, big_xz
+                "{:?} at radius={} clipped {} boundary voxels in {}x{}x{} (faces [top,bot,-x,+x,-z,+z]={:?}, first={:?})!",
+                preset, big_radius, clipped, big_xz, big_y, big_xz, clipped_faces, first_clip
             );
             vox.set_radius_voxels(None);
 
@@ -2363,6 +2946,116 @@ mod tests {
                 "{:?} shell mode produced too few voxels: {}",
                 preset,
                 shell_voxels
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_moon_collision_scaling() {
+        use crate::mesher::{ConstructibleMesher, Mesher};
+        use crate::meshers::warp_greedy::WarpGreedyMesher;
+
+        let vk = HeadlessVulkan::new();
+        let props = vk.device.physical_device().properties();
+        let mem_props = vk.device.physical_device().memory_properties();
+        let vram_mb: u64 = mem_props
+            .memory_heaps
+            .iter()
+            .filter(|h| h.flags.intersects(vulkano::memory::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|h| h.size / (1024 * 1024))
+            .sum();
+        println!(
+            "\nGPU: {} | VRAM: {} MB | max_storage_buffer_range: {} MB | max_buffer_size: {:?} MB",
+            vk.gpu_name,
+            vram_mb,
+            props.max_storage_buffer_range / (1024 * 1024),
+            props.max_buffer_size.map(|s| s / (1024 * 1024)),
+        );
+
+        let mesh = build_preset_mesh(PolyModelPreset::MoonCollision);
+        let mut vox = MeshVoxelizerAnimation::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &mesh,
+        );
+
+        let base_radius = 65.28f32;
+        println!(
+            "{:>6} | {:>13} | {:>8} | {:>8} | {:>9} | {:>8} | {:>8} | {:>9} | {:>8}",
+            "Scale", "Grid (vox)", "Chunks", "Active", "Voxels", "Vox ms", "Mesh ms", "Quads", "VRAM MB"
+        );
+        println!("{}", "-".repeat(102));
+
+        for &scale in &[1.0f32, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0] {
+            let radius = base_radius * scale;
+            let (xz, y) = MeshVoxelizerAnimation::required_chunks_for_radius(radius, 8, 6);
+            let dims = WorldDimensions::new(xz, y, xz);
+            let total_chunks = dims.total_chunks();
+            if total_chunks > 524_288 {
+                println!(
+                    "{:>5.1}x | {:>4}x{:>4}x{:>4} | {:>8} | BLOCKED (> 524,288 current chunk cap)",
+                    scale,
+                    xz * 32,
+                    y * 32,
+                    xz * 32,
+                    total_chunks
+                );
+                continue;
+            }
+            let max_quads = (total_chunks * 4000).clamp(4_000_000, 64_000_000);
+            let pipeline = WorldPipeline::new(
+                vk.device.clone(),
+                vk.queue.clone(),
+                vk.memory_allocator.clone(),
+                total_chunks,
+                max_quads,
+            );
+            pipeline.update_chunk_positions(&dims);
+            let ctx = pipeline.mesher_context();
+            let mut mesher = WarpGreedyMesher::new(&ctx, total_chunks, max_quads);
+
+            vox.set_scale(scale);
+            vox.set_radius_voxels(Some(radius));
+            let chunks_buf = pipeline.chunks_buffer().clone();
+
+            // 2 warmup + 5 timed iterations at t = 6.5 (post-impact, 340 debris + 2 peeling plates!)
+            for _ in 0..2 {
+                vox.update_gpu(&chunks_buf, &dims, 6.5, true, true, false);
+                let _ = pipeline.mesh_gpu_buffer(&dims, &mut mesher);
+            }
+            let mut vox_times = Vec::new();
+            let mut mesh_times = Vec::new();
+            let mut quads = 0u32;
+            for _ in 0..5 {
+                let vt = vox.update_gpu(&chunks_buf, &dims, 6.5, true, true, false);
+                let (bufs, mt, _, _) = pipeline.mesh_gpu_buffer(&dims, &mut mesher);
+                vox_times.push(vt.as_secs_f64() * 1000.0);
+                mesh_times.push(mt.as_secs_f64() * 1000.0);
+                quads = bufs.total_quads;
+            }
+            vox_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            mesh_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let (solid_vox, active_ch) = pipeline.count_scene_stats(&dims);
+            let vram_used_mb = ((total_chunks * 4096)
+                + (max_quads * 8)
+                + (total_chunks * 16)
+                + mesher.extra_vram_bytes() as usize) as f64
+                / (1024.0 * 1024.0);
+            println!(
+                "{:>5.1}x | {:>4}x{:>4}x{:>4} | {:>8} | {:>8} | {:>9} | {:>8.2} | {:>8.2} | {:>9} | {:>8.1}",
+                scale,
+                xz * 32,
+                y * 32,
+                xz * 32,
+                total_chunks,
+                active_ch,
+                solid_vox,
+                vox_times[2],
+                mesh_times[2],
+                quads,
+                vram_used_mb
             );
         }
     }

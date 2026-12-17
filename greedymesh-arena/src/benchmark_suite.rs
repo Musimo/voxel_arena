@@ -8,7 +8,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::animations::city_growth_animation::CityGrowthAnimation;
+use crate::animations::gpu_morph_animation::{GpuMorphAnimation, MorphPattern};
 use crate::animations::mesh_voxelizer::{
     MeshVoxelizerAnimation, PolyModelPreset, build_preset_mesh,
 };
@@ -52,7 +52,7 @@ enum WorldSource {
     GpuTerrain(WorldGenParams),
     FlatSlabs,
     Checkerboard3D,
-    DynamicCity { frames: usize },
+    DynamicOcean { frames: usize },
     DynamicModel { preset: PolyModelPreset, frames: usize },
 }
 
@@ -131,20 +131,20 @@ fn all_scenarios() -> Vec<ScenarioSpec> {
             quick_included: true,
         },
         ScenarioSpec {
-            id: "dynamic_city",
-            title: "Dynamic City Remesh (24x2x24)",
+            id: "dynamic_ocean",
+            title: "Dynamic Ocean Waves (24x2x24)",
             dims: WorldDimensions::new(24, 2, 24),
             max_quads_per_chunk: 8_000,
-            source: WorldSource::DynamicCity { frames: 8 },
+            source: WorldSource::DynamicOcean { frames: 8 },
             quick_included: false,
         },
         ScenarioSpec {
             id: "dynamic_model",
-            title: "Dynamic 3D Model Voxelization (12x6x12)",
+            title: "Dynamic Space Moons (12x6x12)",
             dims: WorldDimensions::new(12, 6, 12),
             max_quads_per_chunk: 8_000,
             source: WorldSource::DynamicModel {
-                preset: PolyModelPreset::TrefoilKnot,
+                preset: PolyModelPreset::MoonCollision,
                 frames: 8,
             },
             quick_included: true,
@@ -353,18 +353,10 @@ pub fn run_benchmark_suite(
                 pipeline.upload_raw_chunks(&raw, &spec.dims);
                 raw
             }
-            WorldSource::DynamicCity { frames } => {
-                // Ground truth computed on final frame state below after city simulation
-                let mut city = CityGrowthAnimation::new(
-                    vk.device.clone(),
-                    vk.queue.clone(),
-                    vk.memory_allocator.clone(),
-                    spec.dims.size_x,
-                );
+            WorldSource::DynamicOcean { frames } => {
+                let mut ocean = GpuMorphAnimation::new(vk.device.clone(), vk.queue.clone());
                 let chunks_buf = pipeline.chunks_buffer().clone();
-                for f in 1..=*frames {
-                    city.update_gpu(&chunks_buf, &spec.dims, f as f32 * 1.5);
-                }
+                ocean.update_gpu(&chunks_buf, &spec.dims, *frames as f32 * 0.45, MorphPattern::Ocean);
                 pipeline.update_chunk_positions(&spec.dims);
                 pipeline.readback_raw_chunks(&spec.dims)
             }
@@ -412,31 +404,18 @@ pub fn run_benchmark_suite(
             let mut verification_report: Option<VerificationReport> = None;
 
             match &spec.source {
-                WorldSource::DynamicCity { frames } => {
-                    // Run deterministic multi-frame city growth: time each frame's remesh
-                    let mut city = CityGrowthAnimation::new(
-                        vk.device.clone(),
-                        vk.queue.clone(),
-                        vk.memory_allocator.clone(),
-                        spec.dims.size_x,
-                    );
+                WorldSource::DynamicOcean { frames } => {
+                    // Run deterministic multi-frame GPU ocean wave morphing: time each frame's remesh
+                    let mut ocean = GpuMorphAnimation::new(vk.device.clone(), vk.queue.clone());
                     let chunks_buf = pipeline.chunks_buffer().clone();
 
-                    // Warmup frames
                     for w in 0..cfg.warmup_iters {
-                        city.update_gpu(&chunks_buf, &spec.dims, (w + 1) as f32 * 0.5);
+                        ocean.update_gpu(&chunks_buf, &spec.dims, (w + 1) as f32 * 0.45, MorphPattern::Ocean);
                         let _ = pipeline.mesh_gpu_buffer(&spec.dims, mesher.as_mut());
                     }
 
-                    // Fresh deterministic city for timed frames
-                    let mut city = CityGrowthAnimation::new(
-                        vk.device.clone(),
-                        vk.queue.clone(),
-                        vk.memory_allocator.clone(),
-                        spec.dims.size_x,
-                    );
                     for f in 1..=*frames {
-                        city.update_gpu(&chunks_buf, &spec.dims, f as f32 * 1.5);
+                        ocean.update_gpu(&chunks_buf, &spec.dims, f as f32 * 0.45, MorphPattern::Ocean);
                         if f == *frames && cfg.verify {
                             pipeline.poison_output_quads();
                         }

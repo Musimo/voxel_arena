@@ -45,6 +45,10 @@ layout(set = 0, binding = 4) uniform SunData {
 
 layout(set = 0, binding = 5) uniform sampler2DArray shadow_map;
 
+layout(std430, set = 0, binding = 6) readonly buffer SparsePageTable {
+    uint page_table[];
+};
+
 #define NUM_CASCADES 3
 
 bool isSolidWorld(int wx, int wy, int wz) {
@@ -61,6 +65,13 @@ bool isSolidWorld(int wx, int wy, int wz) {
     uint lz = uint(wz) & 31u;
     uint chunk_idx = cx * (world.world_size_y * world.world_size_z)
             + cy * world.world_size_z + cz;
+    // Bit 1 of `ao_enabled` selects O(1) sparse virtual chunk page-table lookup
+    if ((world.ao_enabled & 2u) != 0u) {
+        uint slot = page_table[chunk_idx];
+        if (slot == 0xFFFFFFFEu) return true;
+        if (slot >= 0xFFFFFFFCu) return false;
+        chunk_idx = slot;
+    }
     uint column = all_chunks[chunk_idx * 1024u + lx + lz * 32u];
     return ((column >> ly) & 1u) != 0u;
 }
@@ -175,6 +186,62 @@ float computeShadow() {
     return shadow;
 }
 
+float lunarHash3(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float lunarNoise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = lunarHash3(i + vec3(0.0, 0.0, 0.0));
+    float n100 = lunarHash3(i + vec3(1.0, 0.0, 0.0));
+    float n010 = lunarHash3(i + vec3(0.0, 1.0, 0.0));
+    float n110 = lunarHash3(i + vec3(1.0, 1.0, 0.0));
+    float n001 = lunarHash3(i + vec3(0.0, 0.0, 1.0));
+    float n101 = lunarHash3(i + vec3(1.0, 0.0, 1.0));
+    float n011 = lunarHash3(i + vec3(0.0, 1.0, 1.0));
+    float n111 = lunarHash3(i + vec3(1.0, 1.0, 1.0));
+    float x00 = mix(n000, n100, u.x);
+    float x10 = mix(n010, n110, u.x);
+    float x01 = mix(n001, n101, u.x);
+    float x11 = mix(n011, n111, u.x);
+    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+}
+
+// Scale-invariant planetary lunar regolith albedo (works identically at 1x..53x scale):
+// Geometry-locked dark basaltic maria in basins -> silver-grey anorthosite highlands ->
+// exposed rocky crater wall slopes & bright fresh ejecta on crater rims and central peaks!
+vec3 lunarRegolithAlbedo(vec3 u, float r_norm) {
+    vec3 radial = u / max(r_norm, 1e-4);
+    float n_macro = lunarNoise3(u * 2.6 + vec3(1.7, 3.1, 0.8));
+    float n_fine  = lunarNoise3(u * 28.0 + vec3(-4.2, 6.8, -3.5));
+
+    // Geometry-locked elevation (rotates 100% rigidly with the sculpted craters & mountains!)
+    float elev = clamp((r_norm - 0.948) / 0.082, 0.0, 1.0);
+    // Exposed steep crater walls, terraces & mountain scarps (angle between voxel face and radial up)
+    float slope = clamp(1.0 - abs(dot(in_normal, radial)), 0.0, 1.0);
+
+    vec3 mare_basalt = vec3(0.24, 0.255, 0.295);
+    vec3 mid_regolith = vec3(0.56, 0.57, 0.60);
+    vec3 highland = vec3(0.76, 0.77, 0.795);
+    vec3 bright_ejecta = vec3(0.90, 0.91, 0.93);
+
+    float mare_blend = smoothstep(0.14, 0.56, elev * 0.82 + n_macro * 0.18);
+    vec3 c = mix(mare_basalt, mid_regolith, mare_blend);
+    c = mix(c, highland, smoothstep(0.42, 0.84, elev * 0.84 + n_macro * 0.16));
+    // Steep terraced crater walls & cliff outcrops reveal brighter fractured anorthosite bedrock
+    c = mix(c, highland * 1.08, slope * 0.30);
+    // Raised crater rims & central mountain peaks catch bright freshly excavated ejecta dust
+    float rim_ejecta = smoothstep(1.004, 1.034, r_norm);
+    c = mix(c, bright_ejecta, rim_ejecta * 0.72);
+    // Subtle micro-grain so surface never looks flat-shaded up close
+    c *= 0.93 + 0.12 * n_fine;
+    return c;
+}
+
 vec3 livePaletteColor(float palette, float y_norm, uint face) {
     float h = clamp(y_norm, 0.0, 1.0);
     if (palette < 1.5) {
@@ -185,27 +252,8 @@ vec3 livePaletteColor(float palette, float y_norm, uint face) {
         return (h < 0.58)
             ? mix(deep, mid, h / 0.58)
             : mix(mid, crest, (h - 0.58) / 0.42);
-    } else if (palette < 2.5) {
-        // 2: Pulsing Megacity (dark asphalt -> cool steel facades -> warm amber/cyan rooftops)
-        if (h < 0.08) return vec3(0.16, 0.18, 0.22);
-        vec3 base = vec3(0.24, 0.30, 0.42);
-        vec3 high = vec3(0.28, 0.78, 0.96);
-        vec3 peak = vec3(1.00, 0.72, 0.26);
-        vec3 c = (h < 0.65)
-            ? mix(base, high, (h - 0.08) / 0.57)
-            : mix(high, peak, (h - 0.65) / 0.35);
-        if (face == 2u) c = mix(c, vec3(1.0, 0.96, 0.85), 0.25);
-        return c;
-    } else if (palette < 3.5) {
-        // 3: 3D Gyroid Cavern Morph (deep violet -> emerald -> gold arches)
-        vec3 low = vec3(0.22, 0.12, 0.48);
-        vec3 mid = vec3(0.14, 0.82, 0.56);
-        vec3 top = vec3(1.00, 0.82, 0.24);
-        return (h < 0.55)
-            ? mix(low, mid, h / 0.55)
-            : mix(mid, top, (h - 0.55) / 0.45);
     } else if (palette < 4.5) {
-        // 4: Space Model Studio (dark docking platform -> sleek metallic/cobalt/coral/gold hull)
+        // 4: Space Model Studio (Custom OBJ hull in deep space)
         if (h < 0.025) return vec3(0.16, 0.18, 0.24);
         float sh = clamp((h - 0.06) / 0.86, 0.0, 1.0);
         vec3 base = vec3(0.20, 0.48, 0.92);
@@ -217,31 +265,38 @@ vec3 livePaletteColor(float palette, float y_norm, uint face) {
         if (face == 2u) c = mix(c, vec3(1.0, 0.97, 0.90), 0.14);
         return c;
     } else if (palette < 5.5) {
-        // 5: Outer-Space Lunar Regolith (darker basaltic mare basins -> bright silver highlands)
-        if (h < 0.025) return vec3(0.12, 0.14, 0.19);
-        vec3 center = vec3(float(world.world_size_x), float(world.world_size_y), float(world.world_size_z)) * 16.0;
-        vec3 rel = in_local_pos - center;
-        float min_r = min(center.x, min(center.y, center.z));
-        float r_norm = clamp(length(rel) / max(min_r * 0.72, 1.0), 0.0, 1.0);
-        // Subtle mare/highland regolith variation
-        float reg = 0.5 + 0.5 * sin(rel.x * 0.045 + rel.z * 0.032) * cos(rel.y * 0.041 - rel.x * 0.028);
-        vec3 mare = vec3(0.32, 0.34, 0.38);
-        vec3 highland = vec3(0.74, 0.75, 0.78);
-        vec3 ejecta = vec3(0.90, 0.91, 0.93);
-        vec3 c = mix(mare, highland, clamp(r_norm * 0.72 + reg * 0.28, 0.0, 1.0));
-        c = mix(c, ejecta, smoothstep(0.84, 1.0, r_norm) * 0.55);
-        return c;
+        // 5: Outer-Space Lunar Regolith (scale-invariant maria basins, highlands & bright crater rims)
+        vec3 center = (sun.sun_color.w > 1.0)
+            ? sun.sun_color.xyz
+            : vec3(float(world.world_size_x), float(world.world_size_y), float(world.world_size_z)) * 16.0;
+        float moon_r = (sun.sun_color.w > 1.0)
+            ? sun.sun_color.w
+            : max(min(center.x, min(center.y, center.z)) * 0.72, 1.0);
+        vec3 u = (frag_pos - center) / moon_r;
+        return lunarRegolithAlbedo(u, length(u));
     } else {
-        // 6: Two-Moon Giant Impact (silver lunar crust + superheated molten lava/magma ejecta!)
-        if (h < 0.025) return vec3(0.12, 0.14, 0.19);
-        vec3 center = vec3(float(world.world_size_x), float(world.world_size_y), float(world.world_size_z)) * 16.0;
-        vec3 rel = in_local_pos - center;
-        float min_r = min(center.x, min(center.y, center.z));
-        float dist_c = length(rel) / max(min_r * 0.65, 1.0);
-        float reg = 0.5 + 0.5 * sin(rel.x * 0.06 + rel.z * 0.045) * cos(rel.y * 0.055 - rel.x * 0.04);
-        vec3 moon_rock = mix(vec3(0.36, 0.38, 0.43), vec3(0.78, 0.79, 0.82), reg);
-        // Outer tumbling meteorites get darker charred basalt tone
-        moon_rock = mix(moon_rock, vec3(0.38, 0.34, 0.33), smoothstep(0.65, 1.25, dist_c) * 0.55);
+        // 6: Two-Moon Giant Impact (scale-invariant planetary regolith on BOTH Moon A & Moon B!)
+        vec3 center_a = sun.sun_color.xyz;
+        float r_a_vox = max(sun.sun_color.w, 1.0);
+        vec3 center_b = sun.extra_body.xyz;
+        float r_b_vox = max(sun.extra_body.w, 1.0);
+
+        vec3 u_a = (frag_pos - center_a) / r_a_vox;
+        vec3 u_b = (frag_pos - center_b) / r_b_vox;
+        float d_a = length(u_a);
+        float d_b = length(u_b);
+
+        vec3 moon_rock;
+        if (d_b < d_a) {
+            // Impactor Moon B: slightly warmer feldspathic mineral tint to distinguish the two worlds
+            vec3 alb_b = lunarRegolithAlbedo(u_b + vec3(4.3, -2.7, 1.9), d_b);
+            moon_rock = alb_b * vec3(1.03, 0.99, 0.94);
+        } else {
+            moon_rock = lunarRegolithAlbedo(u_a, d_a);
+        }
+        // Outer tumbling debris & meteorites get darker charred basalt tone
+        float min_d = min(d_a, d_b);
+        moon_rock = mix(moon_rock, vec3(0.32, 0.29, 0.28), smoothstep(1.16, 1.95, min_d) * 0.55);
         return moon_rock;
     }
 }
@@ -262,10 +317,15 @@ void main() {
     float shadow_factor = mix(1.0, shadow, sun.shadow_strength);
 
     float ao = 1.0;
-    if (world.ao_enabled != 0u) {
+    if ((world.ao_enabled & 1u) != 0u) {
         float dist = length(mvp.camera_pos.xyz - frag_pos);
-        float ao_far = is_space ? 1200.0 : 450.0;
-        float ao_fade_start = is_space ? 800.0 : 300.0;
+        float world_diag = length(vec3(
+            float(world.world_size_x),
+            float(world.world_size_y),
+            float(world.world_size_z)
+        )) * 32.0;
+        float ao_far = is_space ? max(1200.0, world_diag * 2.4) : 450.0;
+        float ao_fade_start = is_space ? max(800.0, world_diag * 1.7) : 300.0;
         if (dist < ao_far) {
             float raw_ao = computeFragmentAO();
             ao = mix(is_space ? 0.14 : 0.20, 1.0, raw_ao);
@@ -322,8 +382,11 @@ void main() {
             vec3 radial_a = normalize(rel_a + vec3(1e-5));
             vec3 imp_axis = normalize(imp_pos - moon_a_center + vec3(1e-5));
             float frag_ang = acos(clamp(dot(radial_a, imp_axis), -1.0, 1.0));
-            float wave_front = dt_imp * 0.52 + 0.34;
-            float behind_wave = smoothstep(0.22, -0.14, frag_ang - wave_front) * smoothstep(0.05, 0.38, dt_imp);
+            // `sun.sun_direction.w` carries cumulative wave age in multi-impact Sandbox (>0 on repeat hits)
+            // so previously carved craters & 3D canyons NEVER flash dark when a new collision occurs!
+            float wave_age = max(dt_imp, sun.sun_direction.w);
+            float wave_front = wave_age * 0.52 + 0.34;
+            float behind_wave = smoothstep(0.22, -0.14, frag_ang - wave_front) * smoothstep(0.05, 0.38, wave_age);
 
             // Sharp angular cooling-basalt lava veins inside the exposed molten interior (no round sine blobs!)
             vec3 lp = (rel_a / moon_a_r) * 14.0;

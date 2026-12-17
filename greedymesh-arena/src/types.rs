@@ -39,7 +39,7 @@ pub const QUAD_INDICES: [u16; 6] = [0, 1, 3, 0, 3, 2];
 /// - bits 25..28 : `face`  (0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z)
 ///
 /// Bit layout of `chunk_idx_ao`:
-/// - bits  0..20 : `chunk_idx` (linear chunk index in `[0, total_chunks)`)
+/// - bits  0..32 : `chunk_idx` (full 32-bit chunk/slot index; lifts previous 20-bit 1M cap!)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable, Vertex)]
 pub struct QuadData {
@@ -59,7 +59,7 @@ impl QuadData {
                 | (((w - 1) & 31) << 15)
                 | (((h - 1) & 31) << 20)
                 | ((face & 7) << 25),
-            chunk_idx_ao: chunk_idx & 0xFFFFF,
+            chunk_idx_ao: chunk_idx,
         }
     }
 
@@ -103,7 +103,7 @@ impl QuadData {
 
     #[inline]
     pub const fn get_chunk_idx(&self) -> u32 {
-        self.chunk_idx_ao & 0xFFFFF
+        self.chunk_idx_ao
     }
 }
 
@@ -205,6 +205,9 @@ pub struct GpuWorldBuffers {
     pub quad_buffer: Subbuffer<[QuadData]>,
     pub chunk_positions_buffer: Subbuffer<[ChunkGpuData]>,
     pub chunks_buffer: Subbuffer<[u32]>,
+    pub sparse_page_table: Option<Subbuffer<[u32]>>,
+    /// Optional per-face `(first_instance, instance_count)` buckets (`0=+X..5=-Z`) for O(1) GPU face culling!
+    pub face_ranges: Option<[(u32, u32); 6]>,
     pub total_quads: u32,
     pub chunk_count: u32,
 }

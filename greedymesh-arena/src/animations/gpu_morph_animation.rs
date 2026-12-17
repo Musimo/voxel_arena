@@ -26,16 +26,12 @@ use crate::types::WorldDimensions;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MorphPattern {
     Ocean = 0,
-    Megacity = 1,
-    Gyroid = 2,
 }
 
 impl MorphPattern {
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
-            "ocean" | "wave" | "tsunami" | "1" => Some(Self::Ocean),
-            "city" | "megacity" | "towers" | "2" => Some(Self::Megacity),
-            "gyroid" | "cavern" | "caves" | "3" => Some(Self::Gyroid),
+            "ocean" | "wave" | "waves" | "tsunami" | "1" => Some(Self::Ocean),
             _ => None,
         }
     }
@@ -43,8 +39,6 @@ impl MorphPattern {
     pub fn name(self) -> &'static str {
         match self {
             Self::Ocean => "Tsunami Ocean",
-            Self::Megacity => "Pulsing Megacity",
-            Self::Gyroid => "3D Gyroid Cavern",
         }
     }
 
@@ -52,8 +46,6 @@ impl MorphPattern {
     pub fn palette_id(self) -> f32 {
         match self {
             Self::Ocean => 1.0,
-            Self::Megacity => 2.0,
-            Self::Gyroid => 3.0,
         }
     }
 }

@@ -85,13 +85,6 @@ pub mod compute_positions {
     }
 }
 
-pub mod compute_city {
-    vulkano_shaders::shader! {
-        ty: "compute",
-        path: "src/shaders/compute_city.glsl",
-    }
-}
-
 pub mod compute_gpu_morph {
     vulkano_shaders::shader! {
         ty: "compute",
@@ -110,6 +103,95 @@ pub mod compute_voxelize {
     vulkano_shaders::shader! {
         ty: "compute",
         path: "src/shaders/compute_voxelize.glsl",
+        include: ["src/shaders"],
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
+pub mod sparse_deform {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/sparse_deform.comp",
+        include: ["src/shaders"],
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
+pub mod sparse_voxelize {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/sparse_voxelize.comp",
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
+pub mod sparse_clear {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/sparse_clear.comp",
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
+pub mod sparse_resolve {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/sparse_resolve.comp",
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
+pub mod sparse_greedy {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/sparse_greedy.comp",
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
+pub mod lunar_bake_base {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/lunar_bake_base.comp",
+        include: ["src/shaders"],
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
+pub mod lunar_bake_live {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/lunar_bake_live.comp",
+        include: ["src/shaders"],
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
+pub mod sparse_lunar_cull {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/sparse_lunar_cull.comp",
+        include: ["src/shaders"],
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
+pub mod sparse_lunar_fill {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/sparse_lunar_fill.comp",
+        include: ["src/shaders"],
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
     }
 }
 

@@ -1,0 +1,126 @@
+#version 450
+
+// Multi-mode ultra-fast GPU sparse pool maintenance & indirect dispatch setup:
+//   mode 0: Snapshot prev_alloc_count -> indirect[0..2], reset frame counters (1 thread)
+//   mode 1: Clear virtual page_table (0xFFFFFFFF) + xz_seen (0) (256 threads/wg)
+//   mode 2: Zero ONLY prev_alloc_count used slots in pool_chunks & pool_coords (dispatch_indirect)
+//   mode 3: Post-voxelize indirect setup (writes active_xz dispatch; also greedy if shell mode)
+//   mode 4: Post-resolve indirect setup (writes greedy partial + solid_border dispatches)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint mode;
+    uint total_virtual_chunks;
+    uint total_xz;
+    uint max_pool_slots;
+    uint max_solid_slots;
+    uint solid_mode;
+} pc;
+
+layout(std430, set = 0, binding = 0) buffer PageTable {
+    uvec4 page_table_v4[];
+};
+
+layout(std430, set = 0, binding = 1) buffer PoolChunks {
+    uvec4 pool_chunks_v4[];
+};
+
+layout(std430, set = 0, binding = 2) buffer PoolCoords {
+    uvec4 pool_coords[];
+};
+
+layout(std430, set = 0, binding = 3) buffer XzSeen {
+    uint xz_seen[];
+};
+
+layout(std430, set = 0, binding = 4) buffer Counters {
+    // [0]=alloc_count, [1]=active_xz_count, [2]=solid_count, [3]=quad_count,
+    // [4]=voxels_lo, [5]=voxels_hi, [6]=active_chunks, [7]=solid_pos_count,
+    // [8]=prev_alloc_count, [9]=pool_overflow
+    uint counters[];
+};
+
+layout(std430, set = 0, binding = 5) buffer IndirectBuf {
+    // [0..2] = clear_pool, [3..5] = resolve_xz, [6..8] = greedy_partial, [9..11] = greedy_solid
+    uint indirect[];
+};
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        if (gid == 0u) {
+            uint prev_alloc = min(counters[0], pc.max_pool_slots);
+            counters[8] = prev_alloc;
+            indirect[0] = prev_alloc;
+            indirect[1] = 1u;
+            indirect[2] = 1u;
+
+            counters[0] = 0u;
+            counters[1] = 0u;
+            counters[2] = 0u;
+            counters[3] = 0u;
+            counters[4] = 0u;
+            counters[5] = 0u;
+            counters[6] = 0u;
+            counters[7] = 0u;
+            counters[9] = 0u;
+            counters[10] = 0u;
+            counters[11] = 0u;
+            counters[12] = 0u;
+            counters[13] = 0u;
+            counters[14] = 0u;
+            counters[15] = 0u;
+        }
+    } else if (pc.mode == 1u) {
+        // 128-bit vectorized coalesced clear (STG.E.128) for peak ~850 GB/s VRAM bandwidth!
+        uint v4_count = (pc.total_virtual_chunks + 3u) >> 2u;
+        if (gid < v4_count) {
+            page_table_v4[gid] = uvec4(0xFFFFFFFFu);
+        }
+        if (gid < pc.total_xz) {
+            xz_seen[gid * 2u]      = 0xFFFFFFFFu; // min_cy (0xFFFFFFFFu == unseen)
+            xz_seen[gid * 2u + 1u] = 0u;          // max_cy
+        }
+    } else if (pc.mode == 2u) {
+        // 1 workgroup of 256 threads per previously used pool slot -> ONE 128-bit STG.E.128/thread = 4 KB!
+        uint slot = gl_WorkGroupID.x;
+        if (slot < pc.max_pool_slots) {
+            pool_chunks_v4[slot * 256u + lid] = uvec4(0u);
+            if (lid == 0u) {
+                pool_coords[slot] = uvec4(0u);
+            }
+        }
+    } else if (pc.mode == 3u) {
+        if (gid == 0u) {
+            if (pc.solid_mode != 0u) {
+                uint xz_n = min(counters[1], pc.total_xz);
+                indirect[3] = xz_n;
+                indirect[4] = 1u;
+                indirect[5] = 1u;
+            } else {
+                // Hollow Surface Shell skips prefix-XOR; count pass runs over alloc_count
+                uint alloc_n = min(counters[0], pc.max_pool_slots);
+                indirect[3] = alloc_n;
+                indirect[4] = 1u;
+                indirect[5] = 1u;
+            }
+        }
+    } else if (pc.mode == 4u) {
+        if (gid == 0u) {
+            uint alloc_n = min(counters[0], pc.max_pool_slots);
+            uint solid_n = min(counters[2], pc.max_solid_slots);
+            if (counters[0] >= pc.max_pool_slots) {
+                counters[9] = 1u;
+            }
+            indirect[6]  = alloc_n;
+            indirect[7]  = 6u;
+            indirect[8]  = 1u;
+            indirect[9]  = solid_n;
+            indirect[10] = 6u;
+            indirect[11] = 1u;
+        }
+    }
+}

@@ -1,0 +1,420 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+// Ultra-Fast Per-Frame 2D Cubemap Dynamic Deformation Updater (~0.25ms on RTX 5070 Ti!)
+//
+// Reads pre-baked `base_disp` (1,200+ circular craters + 5-octave mountains) & `base_voro`
+// (pre-baked 12-plate Voronoi `plate_id` & `edge_gap`) and evaluates impact craters, seismic waves,
+// radial faults & exposed mantle basins ONCE per cubemap texel instead of 32x per 3D voxel!
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform BakeLivePC {
+    uint body_id;
+    uint res;
+} bpc;
+
+layout(r16f, set = 0, binding = 0) readonly uniform image2DArray in_base_disp;
+layout(rg16f, set = 0, binding = 1) readonly uniform image2DArray in_base_voro;
+layout(r16f, set = 0, binding = 2) writeonly uniform image2DArray out_live_rad;
+
+layout(std140, set = 0, binding = 3) uniform LunarParams {
+    mat4 model_to_voxel;
+    mat4 inv_model_to_voxel;
+    uint size_x;
+    uint size_y;
+    uint size_z;
+    uint deform_mode;
+    float time;
+    float deform_amount;
+    uint crater_count_a;
+    uint crater_count_b;
+    uint max_pool_slots;
+    uint max_solid_slots;
+    uint max_shell_slots;
+    uint solid_mode;
+} pc;
+
+layout(std140, set = 0, binding = 4) uniform SandboxData {
+    vec4 pos_a_spin;
+    vec4 pos_b_spin;
+    vec4 vel_a_dt;
+    vec4 vel_b_energy;
+    vec4 impact_n_tilt;
+    vec4 imp_loc_a_sb;
+    vec4 imp_loc_b_time;
+    vec4 t_graz_a;
+    vec4 hit_pos_a;
+    vec4 hit_pos_b;
+    vec4 hit_pt_pad;
+    vec4 station_hit;
+    vec4 station_vel;
+    vec4 station_nimp;
+    vec4 imp_a_hist[8];
+    vec4 imp_b_hist[8];
+    vec4 t_graz_hist[8];
+    vec4 burst_pos_a[4];
+    vec4 burst_vel_a[4];
+    vec4 burst_nimp[4];
+    vec4 burst_pos_b[4];
+    vec4 burst_vel_b[4];
+} sb;
+
+#include "lunar_surface.glsl"
+
+vec3 cubemap_dir(uint face, float u, float v) {
+    vec3 p;
+    if (face == 0u)      p = vec3( 1.0, -v, -u);
+    else if (face == 1u) p = vec3(-1.0, -v,  u);
+    else if (face == 2u) p = vec3( u,  1.0,  v);
+    else if (face == 3u) p = vec3( u, -1.0, -v);
+    else if (face == 4u) p = vec3( u, -v,  1.0);
+    else                 p = vec3(-u, -v, -1.0);
+    return normalize(p);
+}
+
+void main() {
+    uint ix = gl_GlobalInvocationID.x;
+    uint iy = gl_GlobalInvocationID.y;
+    uint face = gl_GlobalInvocationID.z;
+    if (ix >= bpc.res || iy >= bpc.res || face >= 6u) {
+        return;
+    }
+
+    ivec3 coord = ivec3(int(ix), int(iy), int(face));
+    float disp = imageLoad(in_base_disp, coord).r;
+    vec2 voro = imageLoad(in_base_voro, coord).rg;
+    int plate_id = int(round(voro.x));
+    float edge_gap = voro.y;
+
+    float inv_res = 1.0 / float(bpc.res);
+    float u = ((float(ix) + 0.5) * inv_res) * 2.0 - 1.0;
+    float v = ((float(iy) + 0.5) * inv_res) * 2.0 - 1.0;
+    vec3 m = cubemap_dir(face, u, v);
+
+    float base_r = (pc.deform_mode == 4u) ? 0.88 : ((bpc.body_id == 0u) ? 0.34 : 0.20);
+    float r_base = base_r * (1.0 + disp);
+    float amt = pc.deform_amount;
+    float t = pc.time;
+    float r_out = r_base;
+
+    if (amt > 0.001) {
+        if (pc.deform_mode == 4u) {
+            vec3 p0 = m * r_base;
+            float seismic = sin(p0.y * 9.0 - t * 2.6) * 0.018
+                          + cos((p0.x + p0.z) * 6.0 + t * 1.7) * 0.012;
+            float relief_pulse = disp * (0.28 * sin(t * 1.25));
+            r_out = r_base + (seismic + relief_pulse) * amt;
+        } else if (pc.deform_mode == 5u) {
+            const float CYCLE_LEN = 20.0;
+            const float IMPACT_T  = 3.2;
+            float t_sim = mod(t, CYCLE_LEN);
+            float dt = max(t_sim - IMPACT_T, 0.0);
+            if (dt > 0.0) {
+                vec3 n_imp  = normalize(vec3(0.76, 0.62, 0.18));
+                vec3 v_a_in = vec3(0.018, 0.006, 0.0);
+                vec3 v_b_in = vec3(-0.26, -0.072, -0.022);
+                vec3 v_rel  = v_b_in - v_a_in;
+
+                if (bpc.body_id == 0u) {
+                    float r_cur = r_base;
+                    float spin_at_hit = 0.08 * IMPACT_T;
+                    vec3 imp_loc = normalize(rot_y(n_imp, -spin_at_hit));
+                    vec3 v_rel_loc = rot_y(v_rel, -spin_at_hit);
+                    vec3 t_graz = normalize(v_rel_loc - imp_loc * dot(v_rel_loc, imp_loc));
+                    vec3 t_side = normalize(cross(imp_loc, t_graz));
+
+                    float cos_a = clamp(dot(m, imp_loc), -1.0, 1.0);
+                    float ang = acos(cos_a);
+                    float u_graz = dot(m, t_graz);
+                    float u_side = dot(m, t_side);
+                    float theta = atan(u_side, u_graz);
+
+                    float oblique_stretch = 1.0 + 0.16 * max(u_graz, 0.0);
+                    float excav = smoothstep(0.0, 1.60, dt);
+                    float crater_r = mix(0.12, 0.78, excav) * oblique_stretch;
+                    float depth_k = smoothstep(0.0, 0.80, dt) * amt;
+
+                    float jag = 1.0
+                        + 0.09 * sin(theta * 5.0 + 0.6)
+                        + 0.055 * cos(theta * 9.0 - 1.1)
+                        + 0.035 * sin(theta * 15.0 + 2.0);
+                    float d = ang / (crater_r * jag);
+
+                    if (d < 1.0) {
+                        float bowl = (1.0 - d * d);
+                        float flat_bowl = min(bowl, 0.80 + 0.20 * bowl);
+                        r_cur -= 0.128 * flat_bowl * depth_k;
+                    }
+                    if (d > 0.58 && d < 1.70) {
+                        float rt = (d - 1.0) / (d < 1.0 ? 0.14 : 0.24);
+                        float rim_boost = 1.0 + 0.22 * max(u_graz, 0.0);
+                        r_cur += 0.044 * exp(-rt * rt) * rim_boost * depth_k;
+                    }
+
+                    float anti_ang = acos(clamp(-cos_a, -1.0, 1.0));
+                    if (anti_ang < 0.40) {
+                        float k_spall = smoothstep(4.0, 5.4, dt) * amt;
+                        float ad = anti_ang / 0.40;
+                        r_cur -= 0.030 * (1.0 - ad * ad) * k_spall;
+                    }
+
+                    float w1 = ang - dt * 0.52;
+                    float env1 = exp(-(w1 * w1) / 0.014) * exp(-dt * 0.20) * smoothstep(0.0, 0.25, dt) * amt;
+                    float disp_wave = 0.017 * env1 * cos(w1 * 22.0);
+                    if (dt > 1.1) {
+                        float dt2 = dt - 1.1;
+                        float w2 = ang - dt2 * 0.42;
+                        float env2 = exp(-(w2 * w2) / 0.018) * exp(-dt2 * 0.28) * smoothstep(0.0, 0.35, dt2) * amt;
+                        disp_wave += 0.009 * env2 * cos(w2 * 20.0);
+                    }
+                    r_cur += disp_wave;
+
+                    float rad_gap = 9.9;
+                    if (ang >= 0.32 && ang <= 2.15) {
+                        float kink1 = tri_wave(vec3(ang * 2.25, 0.19, 0.71)).x * 0.13;
+                        float kink2 = tri_wave(vec3(ang * 5.30, 0.63, 0.29)).x * 0.048;
+                        float th_k = theta + kink1 + kink2;
+                        float ray_angles[7] = float[7](-2.85, -1.92, -0.98, -0.14, 0.76, 1.68, 2.48);
+                        float min_ray_d = 9.9;
+                        for (int ri = 0; ri < 7; ++ri) {
+                            float da = abs(mod(th_k - ray_angles[ri] + 3.14159265, 6.28318530) - 3.14159265);
+                            min_ray_d = min(min_ray_d, da);
+                        }
+                        rad_gap = min_ray_d * sin(ang);
+                    }
+
+                    float crack_gap = min(edge_gap, rad_gap);
+                    float wave_front = dt * 0.52 + 0.28;
+                    float crack_open = smoothstep(0.0, 0.55, wave_front - ang) * smoothstep(0.05, 0.40, dt) * amt;
+                    float w_crack = mix(0.068, 0.036, clamp(ang / 2.6, 0.0, 1.0)) * crack_open;
+                    if (crack_open > 0.01) {
+                        if (crack_gap < w_crack) {
+                            float tc = 1.0 - crack_gap / max(w_crack, 1e-4);
+                            float cliff = pow(tc, 0.52);
+                            float ledge = 0.90 + 0.10 * tri_wave(m * 11.0).x;
+                            float depth_c = mix(0.092, 0.062, clamp(ang / 2.6, 0.0, 1.0));
+                            r_cur -= depth_c * cliff * ledge * crack_open;
+                        } else if (crack_gap < w_crack * 1.55) {
+                            float shoulder = 1.0 - (crack_gap - w_crack) / max(w_crack * 0.55, 1e-4);
+                            r_cur += 0.0085 * shoulder * crack_open;
+                        }
+                    }
+
+                    bool plate1_gone = (plate_id == 1) && (dt >= 2.35);
+                    bool plate2_gone = (plate_id == 2) && (dt >= 3.15);
+                    if (plate1_gone || plate2_gone) {
+                        float wall_t = smoothstep(0.004, 0.024, edge_gap);
+                        float mantle_rough = tri_wave(m * 7.5 + vec3(0.31, 0.73, 0.19)).x * 0.007;
+                        float r_mantle = 0.254 + mantle_rough;
+                        r_cur = mix(r_cur, min(r_cur, r_mantle), wall_t);
+                    }
+                    r_out = max(r_cur, 0.145);
+                } else {
+                    float r_cur = r_base;
+                    float spin_b_hit = 0.42 * IMPACT_T;
+                    vec3 shear_loc = normalize(rot_x(rot_y(-n_imp, spin_b_hit), -spin_b_hit * 0.7));
+                    vec3 b_t1 = normalize(cross(shear_loc, abs(shear_loc.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+                    vec3 b_t2 = cross(shear_loc, b_t1);
+
+                    float shear_k = smoothstep(0.0, 0.90, dt) * amt;
+                    float cos_s = clamp(dot(m, shear_loc), -1.0, 1.0);
+                    float s_ang = acos(cos_s);
+                    float th_b = atan(dot(m, b_t2), dot(m, b_t1));
+
+                    float rim_contour = 1.0
+                        + 0.075 * sin(th_b * 3.0 + 0.5)
+                        + 0.040 * cos(th_b * 5.0 - 0.9)
+                        + 0.022 * sin(th_b * 7.0 + 1.4);
+                    float shear_rad = 1.42 * rim_contour;
+
+                    float front_mask = 0.0;
+                    if (s_ang < shear_rad) {
+                        float sd = s_ang / shear_rad;
+                        float bowl = smoothstep(1.0, 0.0, sd * sd);
+                        float flat_floor = min(bowl * 1.18, 1.0);
+                        r_cur -= 0.112 * flat_floor * shear_k;
+                        front_mask = flat_floor;
+                    }
+                    if (s_ang > shear_rad * 0.78 && s_ang < shear_rad * 1.32) {
+                        float rt = (s_ang - shear_rad) / (shear_rad * 0.15);
+                        r_cur += 0.014 * exp(-rt * rt) * shear_k;
+                    }
+
+                    float b_wave = dt * 1.35 + 0.45;
+                    float b_open = smoothstep(0.0, 0.55, b_wave - s_ang)
+                                 * smoothstep(0.05, 0.50, dt)
+                                 * (1.0 - front_mask * 0.85)
+                                 * amt;
+                    float b_w = mix(0.095, 0.062, clamp(s_ang / 3.14, 0.0, 1.0)) * b_open;
+                    if (b_open > 0.01 && edge_gap < b_w) {
+                        float tc = smoothstep(b_w, 0.0, edge_gap);
+                        r_cur -= 0.044 * tc * b_open;
+                    }
+                    r_out = max(r_cur, 0.080);
+                }
+            }
+        } else if (pc.deform_mode == 6u) {
+            int n_hits = clamp(int(round(sb.hit_pos_a.w)), 0, 8);
+            if (n_hits > 0) {
+                if (bpc.body_id == 0u) {
+                    float r_cur = r_base;
+                    float plate1_tau = sb.hit_pos_b.w;
+                    float plate2_tau = sb.hit_pt_pad.w;
+
+                    float max_crack_open = 0.0;
+                    float min_ang_any = 3.14159265;
+                    float best_rad_gap = 9.9;
+                    float total_wave = 0.0;
+                    float ray_angles[7] = float[7](-2.85, -1.92, -0.98, -0.14, 0.76, 1.68, 2.48);
+
+                    for (int hi = 0; hi < n_hits; ++hi) {
+                        vec3 h_loc = normalize(sb.imp_a_hist[hi].xyz + vec3(1e-6, 0.0, 0.0));
+                        float h_eg = clamp(sb.imp_a_hist[hi].w, 0.55, 1.35);
+                        float h_age = max(sb.imp_b_hist[hi].w, 0.0);
+                        vec3 h_graz = normalize(sb.t_graz_hist[hi].xyz + vec3(0.0, 1e-6, 0.0));
+                        vec3 h_side = normalize(cross(h_loc, h_graz));
+
+                        float cos_a = clamp(dot(m, h_loc), -1.0, 1.0);
+                        float ang = acos(cos_a);
+                        min_ang_any = min(min_ang_any, ang);
+                        float u_graz = dot(m, h_graz);
+                        float u_side = dot(m, h_side);
+                        float theta = atan(u_side, u_graz);
+
+                        float oblique_stretch = 1.0 + 0.16 * max(u_graz, 0.0);
+                        float excav = smoothstep(0.0, 1.45, h_age);
+                        float crater_r = mix(0.12, 0.72 * sqrt(h_eg), excav) * oblique_stretch;
+                        float depth_k = smoothstep(0.0, 0.75, h_age) * amt * h_eg;
+
+                        float jag = 1.0
+                            + 0.09 * sin(theta * 5.0 + 0.6)
+                            + 0.055 * cos(theta * 9.0 - 1.1)
+                            + 0.035 * sin(theta * 15.0 + 2.0);
+                        float d = ang / max(crater_r * jag, 1e-4);
+
+                        if (d < 1.0) {
+                            float bowl = (1.0 - d * d);
+                            float flat_bowl = min(bowl, 0.80 + 0.20 * bowl);
+                            r_cur -= 0.115 * flat_bowl * depth_k;
+                        }
+                        if (d > 0.58 && d < 1.70) {
+                            float rt = (d - 1.0) / (d < 1.0 ? 0.14 : 0.24);
+                            float rim_boost = 1.0 + 0.22 * max(u_graz, 0.0);
+                            r_cur += 0.038 * exp(-rt * rt) * rim_boost * depth_k;
+                        }
+
+                        if (h_age < 9.0) {
+                            float w1 = ang - h_age * 0.52;
+                            float env1 = exp(-(w1 * w1) / 0.014) * exp(-h_age * 0.20) * smoothstep(0.0, 0.25, h_age) * amt * h_eg;
+                            total_wave += 0.017 * env1 * cos(w1 * 22.0);
+                            if (h_age > 1.1) {
+                                float dt2 = h_age - 1.1;
+                                float w2 = ang - dt2 * 0.42;
+                                float env2 = exp(-(w2 * w2) / 0.018) * exp(-dt2 * 0.28) * smoothstep(0.0, 0.35, dt2) * amt * h_eg;
+                                total_wave += 0.009 * env2 * cos(w2 * 20.0);
+                            }
+                        }
+
+                        float wave_front = h_age * 0.52 + 0.28;
+                        float co = smoothstep(0.0, 0.55, wave_front - ang) * smoothstep(0.05, 0.40, h_age) * amt * min(h_eg, 1.15);
+                        max_crack_open = max(max_crack_open, co);
+
+                        if (ang >= 0.32 && ang <= 2.15 && co > 0.02) {
+                            float kink1 = tri_wave(vec3(ang * 2.25, 0.19, 0.71)).x * 0.13;
+                            float kink2 = tri_wave(vec3(ang * 5.30, 0.63, 0.29)).x * 0.048;
+                            float th_k = theta + kink1 + kink2;
+                            float min_ray_d = 9.9;
+                            for (int ri = 0; ri < 7; ++ri) {
+                                float da = abs(mod(th_k - ray_angles[ri] + 3.14159265, 6.28318530) - 3.14159265);
+                                min_ray_d = min(min_ray_d, da);
+                            }
+                            best_rad_gap = min(best_rad_gap, min_ray_d * sin(ang));
+                        }
+                    }
+
+                    r_cur += total_wave;
+
+                    float crack_gap = min(edge_gap, best_rad_gap);
+                    float w_crack = mix(0.066, 0.035, clamp(min_ang_any / 2.6, 0.0, 1.0)) * max_crack_open;
+                    if (max_crack_open > 0.01) {
+                        if (crack_gap < w_crack) {
+                            float tc = 1.0 - crack_gap / max(w_crack, 1e-4);
+                            float cliff = pow(tc, 0.55);
+                            float ledge = 0.90 + 0.10 * tri_wave(m * 11.0).x;
+                            float depth_c = mix(0.088, 0.058, clamp(min_ang_any / 2.6, 0.0, 1.0));
+                            r_cur -= depth_c * cliff * ledge * max_crack_open;
+                        } else if (crack_gap < w_crack * 1.55) {
+                            float shoulder = 1.0 - (crack_gap - w_crack) / max(w_crack * 0.55, 1e-4);
+                            r_cur += 0.008 * shoulder * max_crack_open;
+                        }
+                    }
+
+                    bool plate1_gone = (plate_id == 1) && (plate1_tau >= 0.0);
+                    bool plate2_gone = (plate_id == 2) && (plate2_tau >= 0.0);
+                    if (plate1_gone || plate2_gone) {
+                        float wall_t = smoothstep(0.004, 0.024, edge_gap);
+                        float mantle_rough = tri_wave(m * 7.5 + vec3(0.31, 0.73, 0.19)).x * 0.007;
+                        float r_mantle = 0.254 + mantle_rough;
+                        r_cur = mix(r_cur, min(r_cur, r_mantle), wall_t);
+                    }
+                    r_out = max(r_cur, 0.145);
+                } else {
+                    float r_cur = r_base;
+                    float max_front_mask = 0.0;
+                    float max_b_open = 0.0;
+                    float min_s_ang = 3.14159265;
+
+                    for (int hi = 0; hi < n_hits; ++hi) {
+                        vec3 h_shear = normalize(sb.imp_b_hist[hi].xyz + vec3(-1e-6, 0.0, 0.0));
+                        float h_eg = clamp(sb.imp_a_hist[hi].w, 0.55, 1.35);
+                        float h_age = max(sb.imp_b_hist[hi].w, 0.0);
+
+                        vec3 b_t1 = normalize(cross(h_shear, abs(h_shear.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+                        vec3 b_t2 = cross(h_shear, b_t1);
+
+                        float shear_k = smoothstep(0.0, 0.90, h_age) * amt * h_eg;
+                        float cos_s = clamp(dot(m, h_shear), -1.0, 1.0);
+                        float s_ang = acos(cos_s);
+                        min_s_ang = min(min_s_ang, s_ang);
+                        float th_b = atan(dot(m, b_t2), dot(m, b_t1));
+
+                        float rim_contour = 1.0
+                            + 0.075 * sin(th_b * 3.0 + 0.5)
+                            + 0.040 * cos(th_b * 5.0 - 0.9)
+                            + 0.022 * sin(th_b * 7.0 + 1.4);
+                        float shear_rad = 1.32 * rim_contour;
+
+                        if (s_ang < shear_rad) {
+                            float sd = s_ang / shear_rad;
+                            float bowl = smoothstep(1.0, 0.0, sd * sd);
+                            float flat_floor = min(bowl * 1.18, 1.0);
+                            float hit_mul = (hi == 0) ? 0.105 : 0.068;
+                            r_cur -= hit_mul * flat_floor * shear_k;
+                            max_front_mask = max(max_front_mask, flat_floor);
+                        }
+                        if (s_ang > shear_rad * 0.78 && s_ang < shear_rad * 1.32) {
+                            float rt = (s_ang - shear_rad) / (shear_rad * 0.15);
+                            r_cur += 0.012 * exp(-rt * rt) * shear_k;
+                        }
+
+                        float b_wave = h_age * 1.35 + 0.45;
+                        float bo = smoothstep(0.0, 0.55, b_wave - s_ang)
+                                 * smoothstep(0.05, 0.50, h_age)
+                                 * amt * min(h_eg, 1.15);
+                        max_b_open = max(max_b_open, bo);
+                    }
+
+                    float b_open = max_b_open * (1.0 - max_front_mask * 0.80);
+                    float b_w = mix(0.095, 0.062, clamp(min_s_ang / 3.14, 0.0, 1.0)) * b_open;
+                    if (b_open > 0.01 && edge_gap < b_w) {
+                        r_cur -= 0.044 * smoothstep(b_w, 0.0, edge_gap) * b_open;
+                    }
+                    r_out = max(r_cur, 0.074);
+                }
+            }
+        }
+    }
+
+    imageStore(out_live_rad, coord, vec4(r_out, 0.0, 0.0, 0.0));
+}

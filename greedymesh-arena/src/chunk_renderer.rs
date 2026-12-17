@@ -13,7 +13,10 @@ use vulkano::{
     },
     device::{Device, Queue},
     format::Format,
-    image::view::ImageView,
+    image::{
+        sampler::{Filter, Sampler, SamplerAddressMode, SamplerCreateInfo},
+        view::ImageView,
+    },
     memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator},
     pipeline::{
         GraphicsPipeline, Pipeline, PipelineBindPoint, PipelineLayout,
@@ -50,10 +53,13 @@ pub struct RenderBatch<'a> {
 pub struct ChunkRenderer {
     queue: Arc<Queue>,
     render_pass: Arc<RenderPass>,
+    post_render_pass: Arc<RenderPass>,
     pipeline: Arc<GraphicsPipeline>,
     space_sky_pipeline: Arc<GraphicsPipeline>,
     impact_glow_pipeline: Arc<GraphicsPipeline>,
     lens_flare_pipeline: Arc<GraphicsPipeline>,
+    depth_sampler: Arc<Sampler>,
+    dummy_page_table: Subbuffer<[u32]>,
     pub static_buffers: StaticBuffers,
     command_buffer_allocator: Arc<StandardCommandBufferAllocator>,
     descriptor_set_allocator: Arc<StandardDescriptorSetAllocator>,
@@ -81,7 +87,7 @@ impl ChunkRenderer {
                     format: Format::D32_SFLOAT,
                     samples: 1,
                     load_op: Clear,
-                    store_op: DontCare,
+                    store_op: Store,
                 }
             },
             pass: {
@@ -91,12 +97,53 @@ impl ChunkRenderer {
         )
         .unwrap();
 
+        let post_render_pass = vulkano::single_pass_renderpass!(
+            device.clone(),
+            attachments: {
+                color: {
+                    format: image_format,
+                    samples: 1,
+                    load_op: Load,
+                    store_op: Store,
+                }
+            },
+            pass: {
+                color: [color],
+                depth_stencil: {}
+            }
+        )
+        .unwrap();
+
         let pipeline = Self::create_pipeline(device.clone(), render_pass.clone());
         let space_sky_pipeline = Self::create_space_sky_pipeline(device.clone(), render_pass.clone());
         let impact_glow_pipeline =
             Self::create_impact_glow_pipeline(device.clone(), render_pass.clone());
         let lens_flare_pipeline =
-            Self::create_lens_flare_pipeline(device.clone(), render_pass.clone());
+            Self::create_lens_flare_pipeline(device.clone(), post_render_pass.clone());
+        let depth_sampler = Sampler::new(
+            device.clone(),
+            SamplerCreateInfo {
+                mag_filter: Filter::Nearest,
+                min_filter: Filter::Nearest,
+                address_mode: [SamplerAddressMode::ClampToEdge; 3],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dummy_page_table = Buffer::from_iter(
+            memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::STORAGE_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            [0xFFFFFFFFu32],
+        )
+        .unwrap();
         let static_buffers = StaticBuffers::new(memory_allocator.clone());
 
         let command_buffer_allocator = Arc::new(StandardCommandBufferAllocator::new(
@@ -112,10 +159,13 @@ impl ChunkRenderer {
         ChunkRenderer {
             queue,
             render_pass,
+            post_render_pass,
             pipeline,
             space_sky_pipeline,
             impact_glow_pipeline,
             lens_flare_pipeline,
+            depth_sampler,
+            dummy_page_table,
             static_buffers,
             command_buffer_allocator,
             descriptor_set_allocator,
@@ -203,6 +253,15 @@ impl ChunkRenderer {
                             stages: ShaderStages::FRAGMENT,
                             ..DescriptorSetLayoutBinding::descriptor_type(
                                 DescriptorType::CombinedImageSampler,
+                            )
+                        },
+                    ),
+                    (
+                        6,
+                        DescriptorSetLayoutBinding {
+                            stages: ShaderStages::FRAGMENT,
+                            ..DescriptorSetLayoutBinding::descriptor_type(
+                                DescriptorType::StorageBuffer,
                             )
                         },
                     ),
@@ -326,24 +385,25 @@ impl ChunkRenderer {
             .unwrap()
             .entry_point("main")
             .unwrap();
-        Self::create_fullscreen_additive_pipeline(device, render_pass, fs)
+        Self::create_fullscreen_additive_pipeline(device, render_pass, fs, true)
     }
 
     fn create_lens_flare_pipeline(
         device: Arc<Device>,
-        render_pass: Arc<RenderPass>,
+        post_render_pass: Arc<RenderPass>,
     ) -> Arc<GraphicsPipeline> {
         let fs = lens_flare_fs::load(device.clone())
             .unwrap()
             .entry_point("main")
             .unwrap();
-        Self::create_fullscreen_additive_pipeline(device, render_pass, fs)
+        Self::create_fullscreen_additive_pipeline(device, post_render_pass, fs, false)
     }
 
     fn create_fullscreen_additive_pipeline(
         device: Arc<Device>,
         render_pass: Arc<RenderPass>,
         fs: vulkano::shader::EntryPoint,
+        has_depth_attachment: bool,
     ) -> Arc<GraphicsPipeline> {
         let vs = space_sky_vs::load(device.clone())
             .unwrap()
@@ -386,10 +446,14 @@ impl ChunkRenderer {
                     cull_mode: CullMode::None,
                     ..Default::default()
                 }),
-                depth_stencil_state: Some(DepthStencilState {
-                    depth: None,
-                    ..Default::default()
-                }),
+                depth_stencil_state: if has_depth_attachment {
+                    Some(DepthStencilState {
+                        depth: None,
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                },
                 multisample_state: Some(MultisampleState::default()),
                 color_blend_state: Some(ColorBlendState::with_attachment_states(
                     subpass.num_color_attachments(),
@@ -448,7 +512,7 @@ impl ChunkRenderer {
         let framebuffer = Framebuffer::new(
             self.render_pass.clone(),
             FramebufferCreateInfo {
-                attachments: vec![color_image, depth_image],
+                attachments: vec![color_image.clone(), depth_image.clone()],
                 ..Default::default()
             },
         )
@@ -478,10 +542,11 @@ impl ChunkRenderer {
         )
         .unwrap();
 
-        let is_space = batches
+        let palette_id = batches
             .first()
-            .map(|b| b.mvp.clip_params[3] > 3.5)
-            .unwrap_or(false);
+            .map(|b| b.mvp.clip_params[3])
+            .unwrap_or(0.0);
+        let is_space = palette_id > 3.5;
 
         let (sky_r, sky_g, sky_b) = if is_space {
             (0.004, 0.006, 0.012)
@@ -561,6 +626,12 @@ impl ChunkRenderer {
             )
             .unwrap();
 
+            let page_table_buf = batch
+                .buffers
+                .sparse_page_table
+                .clone()
+                .unwrap_or_else(|| self.dummy_page_table.clone());
+
             let descriptor_set = DescriptorSet::new(
                 self.descriptor_set_allocator.clone(),
                 layout.clone(),
@@ -575,6 +646,7 @@ impl ChunkRenderer {
                         shadow_system.shadow_image_view.clone(),
                         shadow_system.sampler.clone(),
                     ),
+                    WriteDescriptorSet::buffer(6, page_table_buf),
                 ],
                 [],
             )
@@ -591,8 +663,32 @@ impl ChunkRenderer {
                 .bind_vertex_buffers(1, batch.buffers.quad_buffer.clone())
                 .unwrap();
 
-            unsafe {
-                builder.draw_indexed(6, draw_quads, 0, 0, 0).unwrap();
+            if let Some(ranges) = batch.buffers.face_ranges {
+                // Skip entire face buckets that are 100% back-facing from outside the world volume!
+                let cam = batch.mvp.camera_pos;
+                let wx = (batch.world_info.size_x * 32) as f32;
+                let wy = (batch.world_info.size_y * 32) as f32;
+                let wz = (batch.world_info.size_z * 32) as f32;
+                let face_can_be_visible = [
+                    cam[0] > 0.0,
+                    cam[0] < wx,
+                    cam[1] > 0.0,
+                    cam[1] < wy,
+                    cam[2] > 0.0,
+                    cam[2] < wz,
+                ];
+                for f in 0..6 {
+                    let (first, count) = ranges[f];
+                    if face_can_be_visible[f] && count > 0 {
+                        unsafe {
+                            builder.draw_indexed(6, count, 0, 0, first).unwrap();
+                        }
+                    }
+                }
+            } else {
+                unsafe {
+                    builder.draw_indexed(6, draw_quads, 0, 0, 0).unwrap();
+                }
             }
         }
 
@@ -608,7 +704,7 @@ impl ChunkRenderer {
             let rot_proj = proj * view_rot;
             let inv_rot_proj = rot_proj.inverse().to_cols_array_2d();
 
-            let mut impact_flash_source: Option<([f32; 2], f32)> = None;
+            let mut impact_flash_source: Option<([f32; 2], f32, f32)> = None;
 
             if is_space {
                 builder
@@ -645,10 +741,15 @@ impl ChunkRenderer {
                     } else {
                         [99.0, 99.0]
                     };
+                    let imp_depth = if clip.w > 0.001 {
+                        (clip.z / clip.w).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
                     // Slower, monumental planetary flash buildup & decay matching 20s timescale
                     let flash_peak = (dt / 0.25).clamp(0.0, 1.0) * (-dt * 0.95).exp() * heat;
                     if clip.w > 0.001 && flash_peak > 0.005 {
-                        impact_flash_source = Some((ndc_xy, flash_peak));
+                        impact_flash_source = Some((ndc_xy, flash_peak, imp_depth));
                     }
 
                     builder
@@ -677,8 +778,12 @@ impl ChunkRenderer {
                 }
             }
 
+            // Close main geometry+sky render pass so `depth_image` can be sampled cleanly in the
+            // depth-occluded lens flare post-pass (zero feedback loop, 100% Vulkan-spec valid!)
+            builder.end_render_pass(Default::default()).unwrap();
+
             // Photographic camera optical lens flare (pentagon aperture ghosts + chromatic circles/rings)
-            // 1) From the Sun whenever looking near/toward it (both space vacuum & sunlit worlds!)
+            // Sampled against the scene depth buffer so neither the Sun nor its halo/flare glows through geometry!
             let sun_dir_v = glam::Vec3::new(
                 sun_data.sun_direction[0],
                 sun_data.sun_direction[1],
@@ -703,20 +808,72 @@ impl ChunkRenderer {
             }
 
             // 2) From the blinding Moon Collision impact flash (warm fiery-gold optical ghosts!)
-            let impact_flare = impact_flash_source.and_then(|(ndc, flash)| {
+            let impact_flare = impact_flash_source.and_then(|(ndc, flash, depth)| {
                 let edge_dist = ndc[0].abs().max(ndc[1].abs());
                 let edge_fade = 1.0 - ((edge_dist - 0.95) / (1.55 - 0.95)).clamp(0.0, 1.0);
                 let strength = flash * edge_fade * 0.95;
                 if strength > 0.005 {
-                    Some((ndc, strength))
+                    Some((ndc, strength, depth))
                 } else {
                     None
                 }
             });
 
             if sun_flare_intensity > 0.003 || impact_flare.is_some() {
+                let post_fb = Framebuffer::new(
+                    self.post_render_pass.clone(),
+                    FramebufferCreateInfo {
+                        attachments: vec![color_image],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let flare_ds_layout = self
+                    .lens_flare_pipeline
+                    .layout()
+                    .set_layouts()
+                    .first()
+                    .unwrap()
+                    .clone();
+                let flare_ds = DescriptorSet::new(
+                    self.descriptor_set_allocator.clone(),
+                    flare_ds_layout,
+                    [WriteDescriptorSet::image_view_sampler(
+                        0,
+                        depth_image,
+                        self.depth_sampler.clone(),
+                    )],
+                    [],
+                )
+                .unwrap();
+
+                let post_viewport = Viewport {
+                    offset: [0.0, 0.0],
+                    extent: [dimensions[0] as f32, dimensions[1] as f32],
+                    depth_range: 0.0..=1.0,
+                };
                 builder
+                    .begin_render_pass(
+                        RenderPassBeginInfo {
+                            clear_values: vec![None],
+                            ..RenderPassBeginInfo::framebuffer(post_fb)
+                        },
+                        SubpassBeginInfo {
+                            contents: SubpassContents::Inline,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                    .set_viewport(0, [post_viewport].into_iter().collect())
+                    .unwrap()
                     .bind_pipeline_graphics(self.lens_flare_pipeline.clone())
+                    .unwrap()
+                    .bind_descriptor_sets(
+                        PipelineBindPoint::Graphics,
+                        self.lens_flare_pipeline.layout().clone(),
+                        0,
+                        flare_ds,
+                    )
                     .unwrap();
 
                 if sun_flare_intensity > 0.003 {
@@ -737,6 +894,7 @@ impl ChunkRenderer {
                                     sun_flare_intensity,
                                 ],
                                 tint_starburst: sun_tint,
+                                occl_params: [1.0, 0.015, 0.00005, 1.0],
                             },
                         )
                         .unwrap();
@@ -745,7 +903,7 @@ impl ChunkRenderer {
                     }
                 }
 
-                if let Some((imp_ndc, imp_strength)) = impact_flare {
+                if let Some((imp_ndc, imp_strength, imp_depth)) = impact_flare {
                     builder
                         .push_constants(
                             self.lens_flare_pipeline.layout().clone(),
@@ -753,6 +911,7 @@ impl ChunkRenderer {
                             lens_flare_fs::PushConstants {
                                 source_params: [imp_ndc[0], imp_ndc[1], aspect, imp_strength],
                                 tint_starburst: [1.00, 0.78, 0.48, 0.42],
+                                occl_params: [imp_depth, 0.025, 0.015, 0.0],
                             },
                         )
                         .unwrap();
@@ -760,10 +919,12 @@ impl ChunkRenderer {
                         builder.draw(3, 1, 0, 0).unwrap();
                     }
                 }
-            }
-        }
 
-        builder.end_render_pass(Default::default()).unwrap();
+                builder.end_render_pass(Default::default()).unwrap();
+            }
+        } else {
+            builder.end_render_pass(Default::default()).unwrap();
+        }
 
         let command_buffer = builder.build().unwrap();
 

@@ -535,6 +535,8 @@ impl WorldPipeline {
                 .chunks_buffer
                 .clone()
                 .slice(0..(chunk_count * 1024) as u64),
+            sparse_page_table: None,
+            face_ranges: None,
             total_quads: clamped,
             chunk_count: chunk_count as u32,
         };

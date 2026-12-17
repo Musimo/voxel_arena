@@ -319,6 +319,8 @@ impl RaceArena {
                 quad_buffer: dedicated_quads,
                 chunk_positions_buffer: lane_tmp.chunk_positions_buffer.clone(),
                 chunks_buffer: lane_tmp.chunks_buffer.clone(),
+                sparse_page_table: None,
+                face_ranges: None,
                 total_quads: lane_tmp.total_quads,
                 chunk_count: lane_tmp.chunk_count,
             };
@@ -1034,6 +1036,8 @@ fn upload_static_quad_mesh(
         quad_buffer,
         chunk_positions_buffer,
         chunks_buffer,
+        sparse_page_table: None,
+        face_ranges: None,
         total_quads: quads.len() as u32,
         chunk_count: chunk_positions.len() as u32,
     }

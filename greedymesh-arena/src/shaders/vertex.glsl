@@ -54,15 +54,27 @@ const vec3 normals[6] = vec3[](
     );
 
 void main() {
-    uint chunk_idx = chunk_idx_ao & 0xFFFFFu;
-
-    vec4 chunk_data = chunk_positions[chunk_idx];
-    vec3 chunk_pos = chunk_data.xyz;
+    uint chunk_idx = chunk_idx_ao;
+    vec3 chunk_pos = chunk_positions[chunk_idx].xyz;
 
     vec3 quad_pos = unpackPosition(packed_data);
+    uint face = unpackFace(packed_data);
+
+    // Exact analytical backface cull BEFORE projection & rasterization!
+    // Eliminates 50% of all triangle rasterization, depth writes & fragment overdraw.
+    vec3 plane_off = vec3(
+        face == 0u ? 1.0 : 0.0,
+        face == 2u ? 1.0 : 0.0,
+        face == 4u ? 1.0 : 0.0
+    );
+    vec3 face_origin_w = (mvp.model * vec4(chunk_pos + quad_pos + plane_off, 1.0)).xyz;
+    if (dot(normals[face], mvp.camera_pos.xyz - face_origin_w) <= 0.0) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+
     float w = float(unpackWidth(packed_data));
     float h = float(unpackHeight(packed_data));
-    uint face = unpackFace(packed_data);
 
     float a = position.x;
     float b = position.z;

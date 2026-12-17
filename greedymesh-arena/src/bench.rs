@@ -218,7 +218,7 @@ impl BenchmarkSystem {
     }
 
     pub fn end_phase_gpu_wait(&mut self) {
-        self.current_timings.gpu_wait_ms = self.phase_timer.elapsed().as_secs_f64() * 1000.0;
+        self.current_timings.gpu_wait_ms += self.phase_timer.elapsed().as_secs_f64() * 1000.0;
         self.phase_timer = Instant::now();
     }
 

@@ -26,22 +26,17 @@ use winit::{
     window::{Window, WindowId},
 };
 
-use crate::animations::WorldAnimation;
-use crate::animations::city_growth_animation::CityGrowthAnimation;
 use crate::animations::gpu_morph_animation::{GpuMorphAnimation, MorphPattern};
-use crate::animations::matrix_rain_animation::MatrixRainAnimation;
 use crate::animations::mesh_voxelizer::{
-    MeshVoxelizerAnimation, PolyMesh, PolyModelPreset, build_preset_mesh,
+    MeshVoxelizerAnimation, MoonSandboxState, PolyMesh, PolyModelPreset, build_preset_mesh,
 };
-use crate::animations::pulsar_animation::PulsarAnimation;
-use crate::animations::wave_animation::WaveAnimation;
 use crate::bench::BenchmarkSystem;
 use crate::camera::Camera;
-use crate::chunk::ChunkBinary;
 use crate::chunk_renderer::ChunkRenderer;
 use crate::mesher::{Mesher, MesherRegistration};
 use crate::race::{RaceArena, RaceScenario};
 use crate::shaders::vs;
+use crate::sparse_voxel::{MAX_SPARSE_VIRTUAL_CHUNKS, SparseVoxelPipeline};
 use crate::sun::{ShadowMapSystem, Sun};
 use crate::types::{GpuWorldBuffers, WorldDimensions, WorldGenParams, WorldInfoGpu};
 use crate::verifier;
@@ -70,7 +65,6 @@ pub struct App {
     active_mesher_idx: usize,
     active_mesher: Option<Box<dyn Mesher>>,
 
-    chunks: Option<Vec<Vec<Vec<ChunkBinary>>>>,
     world_dims: Option<WorldDimensions>,
     world_info: WorldInfoGpu,
 
@@ -106,7 +100,11 @@ pub struct App {
     model_paused: bool,
     model_scale: f32,
     model_telephoto: bool,
+    moon_sandbox: MoonSandboxState,
+    cursor_pos: (f64, f64),
+    rmb_looking: bool,
     mesh_voxelizer: Option<MeshVoxelizerAnimation>,
+    sparse_voxel: Option<SparseVoxelPipeline>,
     last_voxelize_ms: f64,
 
     // Throttled window title & exact GPU solid-voxel / active-chunk counter (refreshed every 0.5s)
@@ -127,11 +125,8 @@ pub struct App {
     initialized: bool,
     render_distance_xz: usize,
     render_distance_y: usize,
-    animation: Option<Box<dyn WorldAnimation>>,
     animation_time: f32,
-    auto_camera: bool,
     gen_params: WorldGenParams,
-    city_animation: Option<CityGrowthAnimation>,
 
     bench: BenchmarkSystem,
     ao_enabled: bool,
@@ -177,7 +172,6 @@ impl App {
             registry,
             active_mesher_idx,
             active_mesher: None,
-            chunks: None,
             world_dims: None,
             world_info: WorldInfoGpu::default(),
             start_in_race: false,
@@ -199,7 +193,7 @@ impl App {
             model_base_rd_xz: 8,
             model_base_rd_y: 6,
             model_base_radius: 65.28,
-            model_preset: PolyModelPreset::TrefoilKnot,
+            model_preset: PolyModelPreset::CrateredMoon,
             model_custom_mesh: None,
             model_solid: true,
             model_deform: true,
@@ -207,7 +201,11 @@ impl App {
             model_paused: false,
             model_scale: 1.0,
             model_telephoto: true,
+            moon_sandbox: MoonSandboxState::new(),
+            cursor_pos: (0.0, 0.0),
+            rmb_looking: false,
             mesh_voxelizer: None,
+            sparse_voxel: None,
             last_voxelize_ms: 0.0,
             last_title_update: Instant::now() - Duration::from_secs(1),
             title_dirty: true,
@@ -222,11 +220,8 @@ impl App {
             initialized: false,
             render_distance_xz,
             render_distance_y,
-            animation: None,
             animation_time: 0.0,
-            auto_camera: false,
             gen_params: WorldGenParams::default(),
-            city_animation: None,
             bench: BenchmarkSystem::new(),
             ao_enabled: true,
             sun: Sun::new(),
@@ -345,8 +340,8 @@ impl App {
     }
 
     fn compute_live_max_quads(chunk_count: usize) -> usize {
-        // Ocean & Megacity produce ~120-350 quads/chunk; Gyroid ~600-1200 quads/chunk.
-        // Cap at 48M quads (384 MB VRAM) so 128x2x128..160x2x160 fits comfortably.
+        // Tsunami Ocean produces ~120-350 quads/chunk.
+        // Cap at 96M quads so up to 256x2x256 fits comfortably.
         (chunk_count * 1400).clamp(12_000_000, 96_000_000)
     }
 
@@ -354,10 +349,10 @@ impl App {
         self.wait_gpu_idle();
         self.race_arena = None;
         self.model_mode = false;
+        self.sparse_voxel = None;
         self.camera.fov = std::f32::consts::FRAC_PI_2;
-        self.city_animation = None;
-        self.animation = None;
-        self.chunks = None;
+        self.camera.near = 0.1;
+        self.camera.far = 10000.0;
 
         self.live_mode = true;
         self.live_rd_xz = rd_xz.clamp(16, 256);
@@ -472,14 +467,14 @@ impl App {
         self.sun.elevation = 0.62;
         self.sun.azimuth = 0.75;
 
-        println!("  LIVE MEGA-WORLD CONTROLS:");
+        println!("  LIVE OCEAN WAVES CONTROLS:");
         println!("     Tab / M           - INSTANTLY switch mesher live (feel the FPS jump!)");
-        println!("     1 / 2 / 3         - Pattern: Tsunami Ocean / Pulsing Megacity / 3D Gyroid");
-        println!("     + / -             - Scale live world size (32..256 XZ chunks)");
+        println!("     + / -             - Scale live ocean size (32..256 XZ chunks)");
         println!("     U                 - Toggle VSync (Immediate unlocked vs Fifo)");
-        println!("     P                 - Pause / Resume animation motion");
+        println!("     P                 - Pause / Resume wave motion");
         println!("     C                 - Reset panoramic overview camera");
         println!("     V                 - Verify current live mesh correctness");
+        println!("     7                 - Switch to Space Lunar Voxelizer");
         println!("     F6 / F12          - Toggle AO / Shadows");
         println!("     0                 - Exit Live Mode -> Normal 3D Viewer");
         println!("===============================================================");
@@ -489,10 +484,10 @@ impl App {
         self.wait_gpu_idle();
         self.live_mode = false;
         self.model_mode = false;
+        self.sparse_voxel = None;
         self.camera.fov = std::f32::consts::FRAC_PI_2;
-        self.city_animation = None;
-        self.animation = None;
-        self.chunks = None;
+        self.camera.near = 0.1;
+        self.camera.far = 10000.0;
         self.active_mesher = None;
         self.world_buffers = None;
         self.world_pipeline = None;
@@ -548,11 +543,17 @@ impl App {
         self.camera.position = pos;
         self.camera.pitch = dir.y.asin();
         self.camera.yaw = dir.z.atan2(dir.x);
-        self.camera.speed = (wx * 0.55 * fov_scale.sqrt()).clamp(60.0, 2400.0);
+        self.camera.near = (wx * 0.0005).clamp(0.1, 8.0);
+        self.camera.far = (wx * 4.5 * fov_scale).max(10000.0);
+        self.camera.speed = (wx * 0.55 * fov_scale.sqrt()).clamp(60.0, 12000.0);
     }
 
     fn compute_model_max_quads(chunk_count: usize) -> usize {
-        (chunk_count * 4000).clamp(4_000_000, 64_000_000)
+        (chunk_count * 4000).clamp(4_000_000, 128_000_000)
+    }
+
+    fn is_sparse_model_active(&self) -> bool {
+        self.model_mode && self.sparse_voxel.is_some()
     }
 
     fn resize_model_volume_preserving_camera(&mut self, new_xz: usize, new_y: usize) {
@@ -573,6 +574,50 @@ impl App {
 
         let dims = WorldDimensions::new(self.model_rd_xz, self.model_rd_y, self.model_rd_xz);
         let chunk_count = dims.total_chunks();
+
+        // Keep exact relative camera offset to the model center & update far clip for huge scales
+        self.camera.position += new_center - old_center;
+        let wx = (new_xz * 32) as f32;
+        let fov_scale = std::f32::consts::FRAC_PI_4.tan() / (self.camera.fov * 0.5).tan();
+        self.camera.near = (wx * 0.0005).clamp(0.1, 8.0);
+        self.camera.far = (wx * 4.5 * fov_scale).max(10000.0);
+        self.camera.speed = (wx * 0.55 * fov_scale.sqrt()).clamp(60.0, 12000.0);
+
+        if self.sparse_voxel.is_some() {
+            // Ultra-fast sparse resize: zero WorldPipeline destroy/recreate!
+            let mut wi = dims.to_gpu();
+            wi.ao_enabled = (if self.ao_enabled { 1 } else { 0 }) | 2;
+            self.world_info = wi;
+            self.world_dims = Some(dims);
+            self.bench.reset_mesh_history();
+
+            let res = {
+                let sparse = self.sparse_voxel.as_mut().unwrap();
+                let vox = self.mesh_voxelizer.as_mut().unwrap();
+                if self.model_preset == PolyModelPreset::MoonSandbox {
+                    vox.set_sandbox_data(&self.moon_sandbox.to_gpu());
+                }
+                sparse.voxelize_and_mesh(
+                    vox,
+                    &dims,
+                    self.animation_time,
+                    self.model_solid,
+                    self.model_deform,
+                )
+            };
+            self.last_voxelize_ms = res.vox_time.as_secs_f64() * 1000.0;
+            self.cached_solid_voxels = res.solid_voxels;
+            self.cached_active_chunks = res.active_chunks;
+            self.bench.record_mesh_only(
+                "Warp-Greedy (Sparse)",
+                res.mesh_time,
+                (res.active_chunks as usize).max(1),
+                res.buffers.total_quads,
+            );
+            self.world_buffers = Some(res.buffers);
+            return;
+        }
+
         let max_quads = Self::compute_model_max_quads(chunk_count);
 
         self.active_mesher = None;
@@ -598,14 +643,14 @@ impl App {
         self.world_info = wi;
         self.world_dims = Some(dims);
 
-        // Keep exact relative camera offset to the model center so scaling never teleports or zooms out
-        self.camera.position += new_center - old_center;
-
         let (buffers, vox_dt, mesh_dt, extra_vram, mesher_name) = {
             let pipeline = self.world_pipeline.as_ref().unwrap();
             let vox = self.mesh_voxelizer.as_mut().unwrap();
             let mesher = self.active_mesher.as_mut().unwrap();
             let chunks_buf = pipeline.chunks_buffer().clone();
+            if self.model_preset == PolyModelPreset::MoonSandbox {
+                vox.set_sandbox_data(&self.moon_sandbox.to_gpu());
+            }
             let v_dt = vox.update_gpu(
                 &chunks_buf,
                 &dims,
@@ -638,7 +683,11 @@ impl App {
     }
 
     fn apply_model_scale(&mut self, new_scale: f32) {
-        const MAX_SAFE_CHUNKS: usize = 524_288; // 20-bit chunk_idx limit / ~2 GB chunks_buffer
+        let max_chunks_cap = if self.is_sparse_model_active() {
+            MAX_SPARSE_VIRTUAL_CHUNKS
+        } else {
+            524_288
+        };
         let clamped_scale = new_scale.max(0.10);
         let radius = self.model_base_radius * clamped_scale;
         let (req_xz, req_y) = MeshVoxelizerAnimation::required_chunks_for_radius(
@@ -648,10 +697,10 @@ impl App {
         );
 
         let req_chunks = req_xz.saturating_mul(req_y).saturating_mul(req_xz);
-        if req_chunks > MAX_SAFE_CHUNKS {
+        if req_chunks > max_chunks_cap {
             println!(
-                "Reached GPU chunk index limit ({}x{}x{} = {} chunks > {} max)",
-                req_xz, req_y, req_xz, req_chunks, MAX_SAFE_CHUNKS
+                "Reached GPU virtual chunk limit ({}x{}x{} = {} chunks > {} max)",
+                req_xz, req_y, req_xz, req_chunks, max_chunks_cap
             );
             return;
         }
@@ -672,7 +721,7 @@ impl App {
             // Add +2 chunk headroom when growing so consecutive + presses stay super smooth
             let mut target_xz = req_xz + 2;
             let mut target_y = req_y + 2;
-            if target_xz.saturating_mul(target_y).saturating_mul(target_xz) > MAX_SAFE_CHUNKS {
+            if target_xz.saturating_mul(target_y).saturating_mul(target_xz) > max_chunks_cap {
                 target_xz = req_xz;
                 target_y = req_y;
             }
@@ -706,12 +755,27 @@ impl App {
         self.wait_gpu_idle();
         let mesh = self.resolve_model_mesh(preset);
         self.model_preset = mesh.preset;
+        if self.model_preset == PolyModelPreset::MoonSandbox {
+            self.moon_sandbox.reset();
+            self.rmb_looking = false;
+            self.release_cursor();
+        }
         if self.model_preset == PolyModelPreset::MoonCollision {
-            // Start right from the beginning of the dramatic approach -> impact -> shatter sequence
+            // Start right from the beginning of the dramatic sequence
             self.animation_time = 0.0;
+        } else if self.model_preset == PolyModelPreset::MoonSandbox {
+            self.moon_sandbox.reset();
+            self.rmb_looking = false;
+            self.release_cursor();
+            println!(
+                "  SANDBOX CONTROLS: LMB Drag/Fling = Grab & Smash Moons | RMB Hold = Look | R = Reset Moons"
+            );
         }
         if let Some(vox) = &mut self.mesh_voxelizer {
             vox.set_mesh(&mesh);
+            if self.model_preset == PolyModelPreset::MoonSandbox {
+                vox.set_sandbox_data(&self.moon_sandbox.to_gpu());
+            }
             println!(
                 "Polygonal 3D Model -> {} ({} verts, {} tris)",
                 vox.mesh_name(),
@@ -727,9 +791,6 @@ impl App {
         self.wait_gpu_idle();
         self.race_arena = None;
         self.live_mode = false;
-        self.city_animation = None;
-        self.animation = None;
-        self.chunks = None;
 
         self.model_mode = true;
         self.model_base_rd_xz = rd_xz.max(4);
@@ -750,6 +811,11 @@ impl App {
 
         let mesh = self.resolve_model_mesh(preset);
         self.model_preset = mesh.preset;
+        if self.model_preset == PolyModelPreset::MoonSandbox {
+            self.moon_sandbox.reset();
+            self.rmb_looking = false;
+            self.release_cursor();
+        }
 
         let dims = WorldDimensions::new(self.model_rd_xz, self.model_rd_y, self.model_rd_xz);
         let chunk_count = dims.total_chunks();
@@ -790,15 +856,8 @@ impl App {
         self.world_buffers = None;
         self.world_pipeline = None;
 
+        let use_sparse = self.current_mesher_id() == "warp_greedy";
         let vulkan = self.vulkan.as_ref().unwrap();
-        let pipeline = WorldPipeline::new(
-            vulkan.device.clone(),
-            vulkan.queue.clone(),
-            vulkan.memory_allocator.clone(),
-            chunk_count,
-            max_quads,
-        );
-        pipeline.update_chunk_positions(&dims);
 
         match &mut self.mesh_voxelizer {
             Some(vox) => {
@@ -819,59 +878,113 @@ impl App {
             }
         }
 
-        self.world_pipeline = Some(pipeline);
-        self.rebuild_active_mesher();
-        self.bench.reset_mesh_history();
-
-        let mut wi = dims.to_gpu();
-        wi.ao_enabled = if self.ao_enabled { 1 } else { 0 };
-        self.world_info = wi;
-        self.world_dims = Some(dims);
-
-        let (buffers, vox_dt, mesh_dt, extra_vram, mesher_name) = {
-            let pipeline = self.world_pipeline.as_ref().unwrap();
-            let vox = self.mesh_voxelizer.as_mut().unwrap();
-            let mesher = self.active_mesher.as_mut().unwrap();
-            let chunks_buf = pipeline.chunks_buffer().clone();
-            let v_dt = vox.update_gpu(
-                &chunks_buf,
+        if use_sparse {
+            let mut sparse = SparseVoxelPipeline::new(
+                vulkan.device.clone(),
+                vulkan.queue.clone(),
+                vulkan.memory_allocator.clone(),
                 &dims,
-                self.animation_time,
-                self.model_solid,
-                self.model_deform,
-                self.model_floor,
             );
-            let (bufs, m_dt, _, _) = pipeline.mesh_gpu_buffer(&dims, mesher.as_mut());
-            (
-                bufs,
-                v_dt,
-                m_dt,
-                mesher.extra_vram_bytes(),
-                mesher.info().name,
-            )
-        };
-        self.last_voxelize_ms = vox_dt.as_secs_f64() * 1000.0;
-        self.bench
-            .record_mesh_only(mesher_name, mesh_dt, chunk_count, buffers.total_quads);
+            let res = {
+                let vox = self.mesh_voxelizer.as_mut().unwrap();
+                if self.model_preset == PolyModelPreset::MoonSandbox {
+                    vox.set_sandbox_data(&self.moon_sandbox.to_gpu());
+                }
+                sparse.voxelize_and_mesh(
+                    vox,
+                    &dims,
+                    self.animation_time,
+                    self.model_solid,
+                    self.model_deform,
+                )
+            };
+            let mut wi = dims.to_gpu();
+            wi.ao_enabled = (if self.ao_enabled { 1 } else { 0 }) | 2;
+            self.world_info = wi;
+            self.world_dims = Some(dims);
+            self.last_voxelize_ms = res.vox_time.as_secs_f64() * 1000.0;
+            self.cached_solid_voxels = res.solid_voxels;
+            self.cached_active_chunks = res.active_chunks;
+            self.bench.reset_mesh_history();
+            self.bench.record_mesh_only(
+                "Warp-Greedy (Sparse)",
+                res.mesh_time,
+                (res.active_chunks as usize).max(1),
+                res.buffers.total_quads,
+            );
+            self.world_buffers = Some(res.buffers);
+            self.sparse_voxel = Some(sparse);
+            println!(
+                "  Backend:    GPU SPARSE VIRTUAL CHUNKS (up to 33.5M virtual ch / ~1T voxels, 256M quads!)"
+            );
+        } else {
+            self.sparse_voxel = None;
+            let pipeline = WorldPipeline::new(
+                vulkan.device.clone(),
+                vulkan.queue.clone(),
+                vulkan.memory_allocator.clone(),
+                chunk_count,
+                max_quads,
+            );
+            pipeline.update_chunk_positions(&dims);
 
-        let vulkan = self.vulkan.as_ref().unwrap();
-        let extent = vulkan.swapchain.image_extent();
-        self.bench.record_buffer_sizes(
-            chunk_count,
-            max_quads,
-            extra_vram,
-            extent,
-            vulkan.swapchain_images.len(),
-        );
-        self.bench.record_memory(
-            chunk_count,
-            buffers.total_quads,
-            false,
-            chunk_count,
-            max_quads,
-            extra_vram,
-        );
-        self.world_buffers = Some(buffers);
+            self.world_pipeline = Some(pipeline);
+            self.rebuild_active_mesher();
+            self.bench.reset_mesh_history();
+
+            let mut wi = dims.to_gpu();
+            wi.ao_enabled = if self.ao_enabled { 1 } else { 0 };
+            self.world_info = wi;
+            self.world_dims = Some(dims);
+
+            let (buffers, vox_dt, mesh_dt, extra_vram, mesher_name) = {
+                let pipeline = self.world_pipeline.as_ref().unwrap();
+                let vox = self.mesh_voxelizer.as_mut().unwrap();
+                let mesher = self.active_mesher.as_mut().unwrap();
+                let chunks_buf = pipeline.chunks_buffer().clone();
+                if self.model_preset == PolyModelPreset::MoonSandbox {
+                    vox.set_sandbox_data(&self.moon_sandbox.to_gpu());
+                }
+                let v_dt = vox.update_gpu(
+                    &chunks_buf,
+                    &dims,
+                    self.animation_time,
+                    self.model_solid,
+                    self.model_deform,
+                    self.model_floor,
+                );
+                let (bufs, m_dt, _, _) = pipeline.mesh_gpu_buffer(&dims, mesher.as_mut());
+                (
+                    bufs,
+                    v_dt,
+                    m_dt,
+                    mesher.extra_vram_bytes(),
+                    mesher.info().name,
+                )
+            };
+            self.last_voxelize_ms = vox_dt.as_secs_f64() * 1000.0;
+            self.bench
+                .record_mesh_only(mesher_name, mesh_dt, chunk_count, buffers.total_quads);
+
+            let vulkan = self.vulkan.as_ref().unwrap();
+            let extent = vulkan.swapchain.image_extent();
+            self.bench.record_buffer_sizes(
+                chunk_count,
+                max_quads,
+                extra_vram,
+                extent,
+                vulkan.swapchain_images.len(),
+            );
+            self.bench.record_memory(
+                chunk_count,
+                buffers.total_quads,
+                false,
+                chunk_count,
+                max_quads,
+                extra_vram,
+            );
+            self.world_buffers = Some(buffers);
+        }
         self.title_dirty = true;
 
         self.camera.fov = if self.model_telephoto {
@@ -885,23 +998,25 @@ impl App {
         self.sun.elevation = 0.30;
         self.sun.azimuth = 2.05;
 
-        println!("  3D MODEL VOXELIZER CONTROLS:");
+        println!("  SPACE LUNAR VOXELIZER CONTROLS:");
         println!("     Tab / M           - INSTANTLY switch greedy mesher live");
-        println!("     1-6               - Model: Knot / Starfighter / Mech / Crystal / Moon / Moon Collision!");
+        println!("     1 / 2 / 3         - Scene: Cratered Moon / Moon Collision / Moon Sandbox (Drag & Smash!)");
         if self.model_custom_mesh.is_some() {
-            println!("     8                 - Custom loaded .obj model");
+            println!("     4                 - Custom loaded .obj model");
         }
+        println!("     LMB / RMB / R     - (Sandbox #3) LMB Drag/Fling moons | RMB Look | R Reset moons");
         println!("     T                 - Toggle Cinema Telephoto FOV (42 deg) vs Wide (75 deg)");
-        println!("     X                 - Toggle Shape Deformation / Articulation ON/OFF");
+        println!("     X                 - Toggle Shape Deformation / Impact Physics ON/OFF");
         println!("     H                 - Toggle Solid Fill (XOR) vs Hollow Surface Shell");
-        println!("     F                 - Toggle Studio Floor ON/OFF");
-        println!("     + / -             - Scale 3D model size (auto-expands voxel volume, no clipping!)");
+        println!("     F                 - Toggle Docking Floor ON/OFF");
+        println!("     + / -             - Scale planetary size (auto-expands sparse volume, no clipping!)");
         println!("     ] / [             - Scale base voxel resolution");
         println!("     P                 - Pause / Resume motion");
         println!("     C                 - Reset overview camera");
         println!("     V                 - Verify current greedy mesh exactness");
+        println!("     6 / L             - Switch to Live Ocean Waves");
         println!("     F6 / F12 / F9     - Toggle AO / Shadows / Sun rotation");
-        println!("     0                 - Exit Model Mode -> Normal 3D Viewer");
+        println!("     0                 - Exit Space Mode -> Normal 3D Viewer");
         println!("===============================================================");
     }
 
@@ -1033,7 +1148,7 @@ impl App {
                     image_type: ImageType::Dim2d,
                     format: Format::D32_SFLOAT,
                     extent: [window_size.width, window_size.height, 1],
-                    usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT,
+                    usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::SAMPLED,
                     ..Default::default()
                 },
                 AllocationCreateInfo::default(),
@@ -1082,9 +1197,6 @@ impl App {
         self.race_arena = None;
         self.live_mode = false;
         self.model_mode = false;
-        self.city_animation = None;
-        self.animation = None;
-        self.chunks = None;
         self.animation_time = 0.0;
 
         let chunks_xz = self.render_distance_xz;
@@ -1170,7 +1282,22 @@ impl App {
             return;
         }
         self.wait_gpu_idle();
-        self.active_mesher_idx = (self.active_mesher_idx + 1) % self.registry.len();
+        let next_idx = (self.active_mesher_idx + 1) % self.registry.len();
+        if self.model_mode {
+            let next_id = self.registry[next_idx].info.id;
+            let cur_chunks = self.model_rd_xz * self.model_rd_y * self.model_rd_xz;
+            if next_id != "warp_greedy" && cur_chunks > 65_536 {
+                println!(
+                    "Keeping [warp_greedy (Sparse)] — dense mesher [{}] exceeds 65K chunks at current scale ({} chunks). Zoom out with `-` to compare.",
+                    next_id, cur_chunks
+                );
+                return;
+            }
+            self.active_mesher_idx = next_idx;
+            self.enter_model_mode(self.model_base_rd_xz, self.model_base_rd_y, self.model_preset);
+            return;
+        }
+        self.active_mesher_idx = next_idx;
         self.rebuild_active_mesher();
         self.bench.reset_mesh_history();
 
@@ -1210,7 +1337,7 @@ impl App {
         self.bench.record_memory(
             chunk_count,
             buffers.total_quads,
-            self.chunks.is_some(),
+            false,
             pipeline.max_chunks(),
             pipeline.max_total_quads(),
             extra_vram,
@@ -1220,6 +1347,49 @@ impl App {
     }
 
     fn verify_current_mesh(&self) {
+        if let (Some(sparse), Some(dims), Some(buffers)) = (
+            self.sparse_voxel.as_ref(),
+            self.world_dims.as_ref(),
+            self.world_buffers.as_ref(),
+        ) {
+            if dims.total_chunks() > 65_536 {
+                println!(
+                    "\nSparse grid ({} virtual chunks) is too huge for CPU dense readback verification — zoom out with `-` (<= 65K chunks) to verify on CPU.",
+                    dims.total_chunks()
+                );
+                return;
+            }
+            println!(
+                "\nVerifying current SPARSE mesh [warp_greedy] ({} virtual ch, {} quads)...",
+                dims.total_chunks(),
+                buffers.total_quads
+            );
+            let (raw_chunks, quads) = sparse.readback_for_verification(dims, buffers.total_quads);
+            let report = verifier::verify_quads(
+                &raw_chunks,
+                dims,
+                &quads,
+                buffers.total_quads,
+                sparse.max_total_quads(),
+            );
+            let ratio = if buffers.total_quads > 0 {
+                report.expected_unit_faces as f64 / buffers.total_quads as f64
+            } else {
+                0.0
+            };
+            println!(
+                "   Status: {} | Expected unit faces: {} | Output quads: {} | Compression: {:.2}x",
+                report.short_status(),
+                report.expected_unit_faces,
+                buffers.total_quads,
+                ratio
+            );
+            if let Some(err) = &report.first_error {
+                println!("   First error: {}", err);
+            }
+            return;
+        }
+
         let (Some(pipeline), Some(dims), Some(buffers)) = (
             self.world_pipeline.as_ref(),
             self.world_dims.as_ref(),
@@ -1258,33 +1428,6 @@ impl App {
         if let Some(err) = &report.first_error {
             println!("   First error: {}", err);
         }
-    }
-
-    fn remesh_chunks(&mut self) {
-        let pipeline = self.world_pipeline.as_ref().unwrap();
-        let chunks = self.chunks.as_ref().unwrap();
-        let dims = self.world_dims.as_ref().unwrap();
-        let mesher = self.active_mesher.as_mut().unwrap();
-
-        let (buffers, mesh_time) = pipeline.mesh_from_cpu(chunks, dims, mesher.as_mut());
-        let chunk_count = dims.total_chunks();
-        self.bench.record_mesh_only(
-            mesher.info().name,
-            mesh_time,
-            chunk_count,
-            buffers.total_quads,
-        );
-
-        self.bench.record_memory(
-            chunk_count,
-            buffers.total_quads,
-            true,
-            pipeline.max_chunks(),
-            pipeline.max_total_quads(),
-            mesher.extra_vram_bytes(),
-        );
-
-        self.world_buffers = Some(buffers);
     }
 
     fn handle_keyboard(&mut self, key: KeyCode, pressed: bool) {
@@ -1428,21 +1571,6 @@ impl App {
                         }
                     );
                 }
-                KeyCode::Digit1 => {
-                    self.live_pattern = MorphPattern::Ocean;
-                    self.bench.reset_mesh_history();
-                    println!("Live Pattern: {}", self.live_pattern.name());
-                }
-                KeyCode::Digit2 => {
-                    self.live_pattern = MorphPattern::Megacity;
-                    self.bench.reset_mesh_history();
-                    println!("Live Pattern: {}", self.live_pattern.name());
-                }
-                KeyCode::Digit3 => {
-                    self.live_pattern = MorphPattern::Gyroid;
-                    self.bench.reset_mesh_history();
-                    println!("Live Pattern: {}", self.live_pattern.name());
-                }
                 KeyCode::Equal => {
                     let next = (self.live_rd_xz + 16).min(256);
                     self.enter_live_mode(next, self.live_rd_y, self.live_pattern);
@@ -1461,7 +1589,8 @@ impl App {
                 }
                 KeyCode::F6 => {
                     self.ao_enabled = !self.ao_enabled;
-                    self.world_info.ao_enabled = if self.ao_enabled { 1 } else { 0 };
+                    let sparse_bit = if self.is_sparse_model_active() { 2 } else { 0 };
+                    self.world_info.ao_enabled = (if self.ao_enabled { 1 } else { 0 }) | sparse_bit;
                     println!("AO: {}", if self.ao_enabled { "ON" } else { "OFF" });
                 }
                 KeyCode::F12 => {
@@ -1556,19 +1685,23 @@ impl App {
                         if self.model_floor { "ON" } else { "OFF" }
                     );
                 }
-                KeyCode::Digit1 => self.switch_model_preset(PolyModelPreset::TrefoilKnot),
-                KeyCode::Digit2 => self.switch_model_preset(PolyModelPreset::Starfighter),
-                KeyCode::Digit3 => self.switch_model_preset(PolyModelPreset::WalkingMech),
-                KeyCode::Digit4 => self.switch_model_preset(PolyModelPreset::MorphPolyhedron),
-                KeyCode::Digit5 => self.switch_model_preset(PolyModelPreset::CrateredMoon),
-                KeyCode::Digit6 => self.switch_model_preset(PolyModelPreset::MoonCollision),
-                KeyCode::Digit8 => {
+                KeyCode::Digit1 => self.switch_model_preset(PolyModelPreset::CrateredMoon),
+                KeyCode::Digit2 => self.switch_model_preset(PolyModelPreset::MoonCollision),
+                KeyCode::Digit3 => self.switch_model_preset(PolyModelPreset::MoonSandbox),
+                KeyCode::Digit4 => {
                     if self.model_custom_mesh.is_some() {
                         self.switch_model_preset(PolyModelPreset::CustomObj);
                     }
                 }
-                KeyCode::Digit9 => self.enter_race_mode(self.race_scenario),
-                KeyCode::KeyL => {
+                KeyCode::KeyR => {
+                    if self.is_moon_sandbox() {
+                        self.moon_sandbox.reset();
+                        self.title_dirty = true;
+                        println!("Moon Sandbox RESET — grab & fling either moon with LMB!");
+                    }
+                }
+                KeyCode::Digit5 | KeyCode::Digit9 => self.enter_race_mode(self.race_scenario),
+                KeyCode::Digit6 | KeyCode::KeyL => {
                     self.enter_live_mode(self.live_rd_xz, self.live_rd_y, self.live_pattern)
                 }
                 KeyCode::Equal | KeyCode::NumpadAdd => {
@@ -1589,7 +1722,8 @@ impl App {
                 }
                 KeyCode::F6 => {
                     self.ao_enabled = !self.ao_enabled;
-                    self.world_info.ao_enabled = if self.ao_enabled { 1 } else { 0 };
+                    let sparse_bit = if self.is_sparse_model_active() { 2 } else { 0 };
+                    self.world_info.ao_enabled = (if self.ao_enabled { 1 } else { 0 }) | sparse_bit;
                     println!("AO: {}", if self.ao_enabled { "ON" } else { "OFF" });
                 }
                 KeyCode::F12 => {
@@ -1606,7 +1740,10 @@ impl App {
                 KeyCode::Digit0 => {
                     println!("Exiting 3D Model Voxelizer -> Normal 3D Viewer");
                     self.model_mode = false;
+                    self.sparse_voxel = None;
                     self.camera.fov = std::f32::consts::FRAC_PI_2;
+                    self.camera.near = 0.1;
+                    self.camera.far = 10000.0;
                     self.camera.position = Vec3::new(32.0, 50.0, 32.0);
                     self.camera.speed = 50.0;
                     self.sun.paused = false;
@@ -1623,41 +1760,29 @@ impl App {
             KeyCode::KeyV => self.verify_current_mesh(),
 
             KeyCode::KeyR => {
-                if self.chunks.is_some() {
-                    self.remesh_chunks();
-                    if let Some((ms, cps, _, _)) = self.bench.pure_mesh_stats() {
-                        println!(
-                            "Remeshed [{}]: {:.2}ms ({}, pure mesh only)",
-                            self.current_mesher_id(),
-                            ms,
-                            BenchmarkSystem::format_chunks_per_sec(cps)
-                        );
-                    }
-                } else {
-                    self.wait_gpu_idle();
-                    if let (Some(pipeline), Some(dims), Some(mesher)) = (
-                        self.world_pipeline.as_ref(),
-                        self.world_dims.as_ref(),
-                        self.active_mesher.as_mut(),
-                    ) {
-                        let (buffers, t, _, _) = pipeline.mesh_gpu_buffer(dims, mesher.as_mut());
-                        let chunk_count = dims.total_chunks();
-                        let cps = chunk_count as f64 / t.as_secs_f64().max(1e-9);
-                        self.bench.record_mesh_only(
-                            mesher.info().name,
-                            t,
-                            chunk_count,
-                            buffers.total_quads,
-                        );
-                        println!(
-                            "Remeshed [{}]: {:.2}ms ({}, pure mesh only) | {} quads",
-                            mesher.info().id,
-                            t.as_secs_f64() * 1000.0,
-                            BenchmarkSystem::format_chunks_per_sec(cps),
-                            buffers.total_quads
-                        );
-                        self.world_buffers = Some(buffers);
-                    }
+                self.wait_gpu_idle();
+                if let (Some(pipeline), Some(dims), Some(mesher)) = (
+                    self.world_pipeline.as_ref(),
+                    self.world_dims.as_ref(),
+                    self.active_mesher.as_mut(),
+                ) {
+                    let (buffers, t, _, _) = pipeline.mesh_gpu_buffer(dims, mesher.as_mut());
+                    let chunk_count = dims.total_chunks();
+                    let cps = chunk_count as f64 / t.as_secs_f64().max(1e-9);
+                    self.bench.record_mesh_only(
+                        mesher.info().name,
+                        t,
+                        chunk_count,
+                        buffers.total_quads,
+                    );
+                    println!(
+                        "Remeshed [{}]: {:.2}ms ({}, pure mesh only) | {} quads",
+                        mesher.info().id,
+                        t.as_secs_f64() * 1000.0,
+                        BenchmarkSystem::format_chunks_per_sec(cps),
+                        buffers.total_quads
+                    );
+                    self.world_buffers = Some(buffers);
                 }
             }
 
@@ -1687,62 +1812,6 @@ impl App {
                 println!("Height: {} - press G", self.render_distance_y);
             }
 
-            KeyCode::Digit1 => {
-                self.city_animation = None;
-                self.animation = Some(Box::new(WaveAnimation::new()));
-                self.animation_time = 0.0;
-                self.bench.reset_mesh_history();
-                if self.chunks.is_none() {
-                    if let (Some(pipeline), Some(dims)) =
-                        (self.world_pipeline.as_ref(), self.world_dims.as_ref())
-                    {
-                        self.chunks = Some(pipeline.readback_chunks(dims));
-                    }
-                }
-                println!("Animation: Wave");
-            }
-            KeyCode::Digit2 => {
-                self.city_animation = None;
-                self.animation = Some(Box::new(MatrixRainAnimation::new(self.render_distance_xz)));
-                self.animation_time = 0.0;
-                self.bench.reset_mesh_history();
-                if self.chunks.is_none() {
-                    if let (Some(pipeline), Some(dims)) =
-                        (self.world_pipeline.as_ref(), self.world_dims.as_ref())
-                    {
-                        self.chunks = Some(pipeline.readback_chunks(dims));
-                    }
-                }
-                println!("Animation: Matrix");
-            }
-            KeyCode::Digit3 => {
-                self.city_animation = None;
-                self.animation = Some(Box::new(PulsarAnimation::new()));
-                self.animation_time = 0.0;
-                self.bench.reset_mesh_history();
-                if self.chunks.is_none() {
-                    if let (Some(pipeline), Some(dims)) =
-                        (self.world_pipeline.as_ref(), self.world_dims.as_ref())
-                    {
-                        self.chunks = Some(pipeline.readback_chunks(dims));
-                    }
-                }
-                println!("Animation: Pulsar");
-            }
-            KeyCode::Digit4 => {
-                self.animation = None;
-                self.chunks = None;
-                self.bench.reset_mesh_history();
-                let vulkan = self.vulkan.as_ref().unwrap();
-                self.city_animation = Some(CityGrowthAnimation::new(
-                    vulkan.device.clone(),
-                    vulkan.queue.clone(),
-                    vulkan.memory_allocator.clone(),
-                    self.render_distance_xz,
-                ));
-                self.animation_time = 0.0;
-                println!("Animation: City");
-            }
             KeyCode::Digit5 => {
                 self.enter_race_mode(self.race_scenario);
             }
@@ -1755,12 +1824,6 @@ impl App {
                     self.model_base_rd_y,
                     self.model_preset,
                 );
-            }
-            KeyCode::Digit0 => {
-                self.animation = None;
-                self.city_animation = None;
-                self.chunks = None;
-                println!("Animation: OFF");
             }
 
             KeyCode::F1 => {
@@ -1826,6 +1889,34 @@ impl App {
         }
     }
 
+    fn is_moon_sandbox(&self) -> bool {
+        self.model_mode && self.model_preset == PolyModelPreset::MoonSandbox
+    }
+
+    fn cursor_world_ray(&self) -> Option<(Vec3, Vec3)> {
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        let ndc_x = (self.cursor_pos.0 as f32 / size.width as f32) * 2.0 - 1.0;
+        let ndc_y = (self.cursor_pos.1 as f32 / size.height as f32) * 2.0 - 1.0;
+        let vp = self.camera.projection_matrix() * self.camera.view_matrix();
+        let inv_vp = vp.inverse();
+        let near_h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let far_h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        if near_h.w.abs() < 1e-6 || far_h.w.abs() < 1e-6 {
+            return None;
+        }
+        let p_near = near_h.truncate() / near_h.w;
+        let p_far = far_h.truncate() / far_h.w;
+        let dir = (p_far - p_near).normalize_or_zero();
+        if dir.length_squared() < 1e-6 {
+            return None;
+        }
+        Some((self.camera.position, dir))
+    }
+
     fn capture_cursor(&mut self) {
         if let Some(window) = &self.window {
             self.cursor_captured = true;
@@ -1833,6 +1924,14 @@ impl App {
             let _ = window
                 .set_cursor_grab(winit::window::CursorGrabMode::Locked)
                 .or_else(|_| window.set_cursor_grab(winit::window::CursorGrabMode::Confined));
+        }
+    }
+
+    fn release_cursor(&mut self) {
+        self.cursor_captured = false;
+        if let Some(window) = &self.window {
+            window.set_cursor_visible(true);
+            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
         }
     }
 
@@ -1870,7 +1969,7 @@ impl App {
                     image_type: ImageType::Dim2d,
                     format: Format::D32_SFLOAT,
                     extent: [window_size.width, window_size.height, 1],
-                    usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT,
+                    usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::SAMPLED,
                     ..Default::default()
                 },
                 AllocationCreateInfo::default(),
@@ -1995,7 +2094,6 @@ impl App {
         if let Some(mut future) = self.previous_frame_end.take() {
             future.cleanup_finished();
         }
-        self.bench.end_phase_gpu_wait();
 
         let (image_index, suboptimal, acquire_future) =
             match swapchain::acquire_next_image(vulkan.swapchain.clone(), None) {
@@ -2006,16 +2104,33 @@ impl App {
                 }
                 Err(e) => panic!("Failed to acquire next image: {e}"),
             };
+        self.bench.end_phase_gpu_wait();
 
         if suboptimal {
             self.recreate_swapchain = true;
         }
 
-        let mut sun_data = self.sun.gpu_data(
-            self.camera.position,
-            self.camera.forward(),
-            self.camera.aspect_ratio,
-        );
+        let mut sun_data = if self.model_mode {
+            if let Some(dims) = &self.world_dims {
+                let cx = (dims.size_x * 16) as f32;
+                let cy = (dims.size_y * 16) as f32;
+                let cz = (dims.size_z * 16) as f32;
+                let scene_r = cx.max(cy).max(cz);
+                self.sun.gpu_data_model(Vec3::new(cx, cy, cz), scene_r)
+            } else {
+                self.sun.gpu_data(
+                    self.camera.position,
+                    self.camera.forward(),
+                    self.camera.aspect_ratio,
+                )
+            }
+        } else {
+            self.sun.gpu_data(
+                self.camera.position,
+                self.camera.forward(),
+                self.camera.aspect_ratio,
+            )
+        };
         if !self.shadows_enabled {
             sun_data.shadow_strength = 0.0;
         }
@@ -2024,7 +2139,15 @@ impl App {
             (self.live_pattern.palette_id(), 0.0, 0.0, [0.85, 0.85, 0.85, 0.0])
         } else if self.model_mode {
             match self.model_preset {
-                PolyModelPreset::CrateredMoon => (5.0, 0.0, 0.0, [0.85, 0.85, 0.85, 0.0]),
+                PolyModelPreset::CrateredMoon => {
+                    let (grid_center, scale_vox) = match (&self.mesh_voxelizer, &self.world_dims) {
+                        (Some(vox), Some(dims)) => vox.sandbox_grid_transform(dims),
+                        _ => (Vec3::ZERO, 64.0),
+                    };
+                    sun_data.sun_color =
+                        [grid_center.x, grid_center.y, grid_center.z, scale_vox * 0.88];
+                    (5.0, 0.0, 0.0, [0.85, 0.85, 0.85, 0.0])
+                }
                 PolyModelPreset::MoonCollision => {
                     // Synced to 20s heavy planetary cycle in compute_voxelize.glsl (IMPACT_T = 3.20)
                     let t_sim = self.animation_time.rem_euclid(20.0);
@@ -2057,7 +2180,27 @@ impl App {
                         [imp_pos.x, imp_pos.y, imp_pos.z, scale_vox],
                     )
                 }
-                _ => (4.0, 0.0, 0.0, [0.85, 0.85, 0.85, 0.0]),
+                PolyModelPreset::MoonSandbox => {
+                    let (grid_center, scale_vox) = match (&self.mesh_voxelizer, &self.world_dims) {
+                        (Some(vox), Some(dims)) => vox.sandbox_grid_transform(dims),
+                        _ => (Vec3::ZERO, 64.0),
+                    };
+                    let (imp_pos, moon_a_pos, moon_b_pos, moon_b_r, heat, dt, cum_wave) =
+                        self.moon_sandbox.world_render_params(grid_center, scale_vox);
+                    let heat = if self.model_deform { heat } else { 0.0 };
+                    sun_data.sun_direction[3] = cum_wave;
+                    sun_data.sun_color =
+                        [moon_a_pos.x, moon_a_pos.y, moon_a_pos.z, scale_vox * 0.34];
+                    sun_data.extra_body =
+                        [moon_b_pos.x, moon_b_pos.y, moon_b_pos.z, moon_b_r];
+                    (
+                        6.0,
+                        heat,
+                        dt,
+                        [imp_pos.x, imp_pos.y, imp_pos.z, scale_vox],
+                    )
+                }
+                PolyModelPreset::CustomObj => (4.0, 0.0, 0.0, [0.85, 0.85, 0.85, 0.0]),
             }
         } else {
             (0.0, 0.0, 0.0, [0.85, 0.85, 0.85, 0.0])
@@ -2078,6 +2221,7 @@ impl App {
         };
 
         self.bench.begin_phase();
+        let active_cascades = if self.model_mode { 1 } else { 3 };
         let shadow_future: Box<dyn GpuFuture> = if self.shadows_enabled {
             shadow_system.render_shadow_map(
                 sync::now(vulkan.device.clone()).boxed(),
@@ -2085,6 +2229,7 @@ impl App {
                 &sun_data,
                 vulkan.renderer.static_buffers.vertex_buffer.clone(),
                 vulkan.renderer.static_buffers.index_buffer.clone(),
+                active_cascades,
             )
         } else {
             sync::now(vulkan.device.clone()).boxed()
@@ -2130,10 +2275,12 @@ impl App {
         self.bench.end_phase_present();
 
         if self.title_dirty || self.last_title_update.elapsed() >= Duration::from_millis(500) {
-            if let (Some(pipeline), Some(dims)) = (&self.world_pipeline, &self.world_dims) {
-                let (vox, act) = pipeline.count_scene_stats(dims);
-                self.cached_solid_voxels = vox;
-                self.cached_active_chunks = act;
+            if !self.is_sparse_model_active() {
+                if let (Some(pipeline), Some(dims)) = (&self.world_pipeline, &self.world_dims) {
+                    let (vox, act) = pipeline.count_scene_stats(dims);
+                    self.cached_solid_voxels = vox;
+                    self.cached_active_chunks = act;
+                }
             }
             self.last_title_update = Instant::now();
             self.title_dirty = false;
@@ -2155,7 +2302,7 @@ impl App {
                         "Mesh:-".to_string()
                     };
                     format!(
-                        "LIVE [{}] {} FPS | Voxels:{} | Ch:{}/{} | {} | Morph:{:.2}ms | {:.2}M quads | {} [Tab:Switch 1-3:Mode +/-:Size]",
+                        "LIVE [{}] {} FPS | Voxels:{} | Ch:{}/{} | {} | Morph:{:.2}ms | {:.2}M quads | {} [Tab:Switch +/-:Size 7:Space]",
                         self.current_mesher_id(),
                         self.bench.current_fps(),
                         vox_str,
@@ -2177,8 +2324,13 @@ impl App {
                         .as_ref()
                         .map(|v| (v.mesh_name(), v.tri_count()))
                         .unwrap_or(("Model", 0));
+                    let hint = if self.model_preset == PolyModelPreset::MoonSandbox {
+                        "[LMB:Drag/Fling Moons RMB:Look R:Reset +/-:Scale 1-3:Space]"
+                    } else {
+                        "[Tab:Mesher 1-3:Space +/-:Scale [/]:Res T:Lens X:Deform H:Solid/Shell]"
+                    };
                     format!(
-                        "MODEL [{}] {} FPS | Voxels:{} | Ch:{}/{} | {} | Vox:{:.2}ms | {} ({} tris, {:.2}x) | {}{} | {} quads [Tab:Mesher 1-6:Model +/-:Scale [/]:Res X:Deform H:Solid/Shell]",
+                        "MODEL [{}] {} FPS | Voxels:{} | Ch:{}/{} | {} | Vox:{:.2}ms | {} ({} tris, {:.2}x) | {}{} | {} quads {}",
                         self.current_mesher_id(),
                         self.bench.current_fps(),
                         vox_str,
@@ -2192,6 +2344,7 @@ impl App {
                         if self.model_solid { "Solid" } else { "Shell" },
                         if self.model_deform { "+Deform" } else { "" },
                         wb.total_quads,
+                        hint,
                     )
                 } else {
                     self.bench.title_string(
@@ -2252,10 +2405,9 @@ impl ApplicationHandler for App {
             println!("     B                 - Print benchmark report");
             println!("     +/-               - XZ render distance");
             println!("     ]/[               - Y render distance");
-            println!("     1/2/3/4/0         - Animations (Wave/Matrix/Pulsar/City/Off)");
             println!("     5                 - 3D Side-by-Side Mesher Race");
-            println!("     6                 - LIVE 2.4-BILLION-VOXEL GPU MEGA-WORLD!");
-            println!("     7                 - LIVE 3D POLYGONAL MODEL VOXELIZER!");
+            println!("     6                 - LIVE 2.4-BILLION-VOXEL OCEAN WAVES!");
+            println!("     7                 - SPACE LUNAR VOXELIZER (Moon / Collision / Sandbox)!");
             println!("     F1-F5             - World gen params");
             println!("     F6                - Toggle AO");
             println!("     F7/F8/F9/F10/F11  - Sun controls");
@@ -2283,12 +2435,61 @@ impl ApplicationHandler for App {
                 self.handle_keyboard(key, state == ElementState::Pressed);
             }
 
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } => {
-                self.capture_cursor();
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_pos = (position.x, position.y);
+                if self.is_moon_sandbox() && self.moon_sandbox.grabbed.is_some() {
+                    if let (Some((ro, rd)), Some(vox), Some(dims)) = (
+                        self.cursor_world_ray(),
+                        &self.mesh_voxelizer,
+                        &self.world_dims,
+                    ) {
+                        let (grid_center, scale_vox) = vox.sandbox_grid_transform(dims);
+                        self.moon_sandbox.update_drag_ray(
+                            ro,
+                            rd,
+                            self.camera.forward(),
+                            grid_center,
+                            scale_vox,
+                        );
+                    }
+                }
+            }
+
+            WindowEvent::MouseInput { state, button, .. } => {
+                if self.is_moon_sandbox() {
+                    match (button, state) {
+                        (MouseButton::Left, ElementState::Pressed) => {
+                            if let (Some((ro, rd)), Some(vox), Some(dims)) = (
+                                self.cursor_world_ray(),
+                                &self.mesh_voxelizer,
+                                &self.world_dims,
+                            ) {
+                                let (grid_center, scale_vox) = vox.sandbox_grid_transform(dims);
+                                self.moon_sandbox.try_grab(
+                                    ro,
+                                    rd,
+                                    self.camera.forward(),
+                                    grid_center,
+                                    scale_vox,
+                                );
+                            }
+                        }
+                        (MouseButton::Left, ElementState::Released) => {
+                            self.moon_sandbox.release_grab();
+                        }
+                        (MouseButton::Right, ElementState::Pressed) => {
+                            self.rmb_looking = true;
+                            self.capture_cursor();
+                        }
+                        (MouseButton::Right, ElementState::Released) => {
+                            self.rmb_looking = false;
+                            self.release_cursor();
+                        }
+                        _ => {}
+                    }
+                } else if button == MouseButton::Left && state == ElementState::Pressed {
+                    self.capture_cursor();
+                }
             }
 
             WindowEvent::RedrawRequested => {
@@ -2314,21 +2515,71 @@ impl ApplicationHandler for App {
                 }
 
                 if self.model_mode {
+                    self.bench.begin_phase();
                     self.wait_gpu_idle();
+                    self.bench.end_phase_gpu_wait();
                     self.bench.begin_phase();
                     if !self.model_paused {
                         self.animation_time += delta_time;
+                        if self.model_preset == PolyModelPreset::MoonSandbox {
+                            if self.moon_sandbox.grabbed.is_some() {
+                                if let (Some((ro, rd)), Some(vox), Some(dims)) = (
+                                    self.cursor_world_ray(),
+                                    &self.mesh_voxelizer,
+                                    &self.world_dims,
+                                ) {
+                                    let (grid_center, scale_vox) =
+                                        vox.sandbox_grid_transform(dims);
+                                    self.moon_sandbox.update_drag_ray(
+                                        ro,
+                                        rd,
+                                        self.camera.forward(),
+                                        grid_center,
+                                        scale_vox,
+                                    );
+                                }
+                            }
+                            self.moon_sandbox.step(delta_time);
+                        }
                     }
                     let time = self.animation_time;
                     let solid = self.model_solid;
                     let deform = self.model_deform;
                     let floor = self.model_floor;
-                    if let (Some(vox), Some(pipeline), Some(dims), Some(mesher)) = (
+                    let is_sandbox = self.model_preset == PolyModelPreset::MoonSandbox;
+                    let sandbox_gpu = if is_sandbox {
+                        Some(self.moon_sandbox.to_gpu())
+                    } else {
+                        None
+                    };
+                    if let (Some(sparse), Some(vox), Some(dims)) = (
+                        &mut self.sparse_voxel,
+                        &mut self.mesh_voxelizer,
+                        &self.world_dims,
+                    ) {
+                        if let Some(ref sb) = sandbox_gpu {
+                            vox.set_sandbox_data(sb);
+                        }
+                        let res = sparse.voxelize_and_mesh(vox, dims, time, solid, deform);
+                        self.last_voxelize_ms = res.vox_time.as_secs_f64() * 1000.0;
+                        self.cached_solid_voxels = res.solid_voxels;
+                        self.cached_active_chunks = res.active_chunks;
+                        self.bench.record_mesh_only(
+                            "Warp-Greedy (Sparse)",
+                            res.mesh_time,
+                            (res.active_chunks as usize).max(1),
+                            res.buffers.total_quads,
+                        );
+                        self.world_buffers = Some(res.buffers);
+                    } else if let (Some(vox), Some(pipeline), Some(dims), Some(mesher)) = (
                         &mut self.mesh_voxelizer,
                         &self.world_pipeline,
                         &self.world_dims,
                         &mut self.active_mesher,
                     ) {
+                        if let Some(ref sb) = sandbox_gpu {
+                            vox.set_sandbox_data(sb);
+                        }
                         let chunks_buf = pipeline.chunks_buffer().clone();
                         let vox_dt = vox.update_gpu(&chunks_buf, dims, time, solid, deform, floor);
                         self.last_voxelize_ms = vox_dt.as_secs_f64() * 1000.0;
@@ -2354,7 +2605,9 @@ impl ApplicationHandler for App {
                 if self.live_mode {
                     // Wait for previous frame render before overwriting shared quad buffer
                     // (guarantees zero data race AND pure isolated morph/mesh timings)
+                    self.bench.begin_phase();
                     self.wait_gpu_idle();
+                    self.bench.end_phase_gpu_wait();
                     self.bench.begin_phase();
                     if !self.live_paused {
                         self.animation_time += delta_time;
@@ -2388,55 +2641,6 @@ impl ApplicationHandler for App {
                     self.bench.end_frame();
                     return;
                 }
-
-                self.bench.begin_phase();
-
-                if let (Some(city), Some(pipeline), Some(dims), Some(mesher)) = (
-                    &mut self.city_animation,
-                    &self.world_pipeline,
-                    &self.world_dims,
-                    &mut self.active_mesher,
-                ) {
-                    self.animation_time += delta_time;
-                    let time = self.animation_time;
-                    let chunks_buf = pipeline.chunks_buffer().clone();
-                    if city.update_gpu(&chunks_buf, dims, time) {
-                        let (buffers, mesh_time, _, _) =
-                            pipeline.mesh_gpu_buffer(dims, mesher.as_mut());
-                        self.bench.record_mesh_only(
-                            mesher.info().name,
-                            mesh_time,
-                            dims.total_chunks(),
-                            buffers.total_quads,
-                        );
-                        self.world_buffers = Some(buffers);
-                    }
-                } else {
-                    let mut needs_remesh = false;
-                    let mut new_camera_pos = None;
-
-                    if let (Some(anim), Some(chunks), Some(dims)) =
-                        (&mut self.animation, &mut self.chunks, &self.world_dims)
-                    {
-                        self.animation_time += delta_time;
-                        let anim_time = self.animation_time;
-                        if anim.update(chunks, dims, anim_time, delta_time) {
-                            needs_remesh = true;
-                        }
-                        if self.auto_camera {
-                            new_camera_pos = anim.camera_position(anim_time);
-                        }
-                    }
-
-                    if needs_remesh {
-                        self.remesh_chunks();
-                    }
-                    if let Some(pos) = new_camera_pos {
-                        self.camera.position = pos;
-                    }
-                }
-
-                self.bench.end_phase_animation();
 
                 self.render();
                 self.bench.end_frame();

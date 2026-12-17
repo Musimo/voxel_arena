@@ -1,0 +1,136 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// Pass 2: Stream-compact active (chunk, face) tasks into `active_tasks[]` and populate
+// `indirect_args.x` for `vkCmdDispatchIndirect`.
+//   - Empty chunks (state == 0): emit 0 tasks -> NEVER occupy any greedy-mesh GPU workgroups!
+//   - Buried solid faces (state == 2 facing state == 2): emit 0 tasks!
+//   - Exposed solid faces facing empty air / world border (state == 2 facing state == 0):
+//     directly emit 1 single maximal 32x32 quad here -> 0 greedy-mesh workgroups needed!
+//   - Solid faces facing partial chunks (state == 2 facing state == 1): emit border-only task.
+//   - Partial chunks (state == 1): emit all 6 faces consecutively for L2 cache locality.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint size_x;
+    uint size_y;
+    uint size_z;
+    uint max_total_quads;
+} pc;
+
+layout(std430, set = 0, binding = 0) restrict readonly buffer ChunkState {
+    uint chunk_state[];
+};
+
+layout(std430, set = 0, binding = 1) restrict writeonly buffer ActiveTasks {
+    uint active_tasks[];
+};
+
+layout(std430, set = 0, binding = 2) restrict buffer IndirectArgs {
+    uint dispatch_x;
+    uint dispatch_y;
+    uint dispatch_z;
+};
+
+layout(std430, set = 0, binding = 3) restrict writeonly buffer OutputQuads {
+    uvec2 output_quads[];
+};
+
+layout(std430, set = 0, binding = 4) restrict buffer Counter {
+    uint quad_count;
+};
+
+uint pack_full_32x32_face(uint face) {
+    // width = 32 (31 << 15), height = 32 (31 << 20) -> 0x01FF8000u
+    uint size_and_face = 0x01FF8000u | (face << 25u);
+    if (face == 0u) return size_and_face | 31u;          // +X: x=31, y=0,  z=0
+    if (face == 2u) return size_and_face | (31u << 5u);  // +Y: x=0,  y=31, z=0
+    if (face == 4u) return size_and_face | (31u << 10u); // +Z: x=0,  y=0,  z=31
+    return size_and_face;                                // -X, -Y, -Z: (0, 0, 0)
+}
+
+void main() {
+    uint syz = pc.size_y * pc.size_z;
+    uint total_chunks = pc.size_x * syz;
+    uint chunk_idx = gl_GlobalInvocationID.x;
+
+    uint emit_mask = 0u;
+    uint full_quad_mask = 0u;
+    uint st = 0u;
+
+    if (chunk_idx < total_chunks) {
+        st = chunk_state[chunk_idx];
+        if (st == 1u) {
+            emit_mask = 0x3Fu;
+        } else if (st == 2u) {
+            uint cx = chunk_idx / syz;
+            uint rem = chunk_idx - cx * syz;
+            uint cy = rem / pc.size_z;
+            uint cz = rem - cy * pc.size_z;
+
+            uint nb0 = (cx + 1u < pc.size_x) ? chunk_state[chunk_idx + syz] : 0u;
+            uint nb1 = (cx > 0u)             ? chunk_state[chunk_idx - syz] : 0u;
+            uint nb2 = (cy + 1u < pc.size_y) ? chunk_state[chunk_idx + pc.size_z] : 0u;
+            uint nb3 = (cy > 0u)             ? chunk_state[chunk_idx - pc.size_z] : 0u;
+            uint nb4 = (cz + 1u < pc.size_z) ? chunk_state[chunk_idx + 1u] : 0u;
+            uint nb5 = (cz > 0u)             ? chunk_state[chunk_idx - 1u] : 0u;
+
+            if (nb0 == 0u) full_quad_mask |= 1u;  else if (nb0 == 1u) emit_mask |= 1u;
+            if (nb1 == 0u) full_quad_mask |= 2u;  else if (nb1 == 1u) emit_mask |= 2u;
+            if (nb2 == 0u) full_quad_mask |= 4u;  else if (nb2 == 1u) emit_mask |= 4u;
+            if (nb3 == 0u) full_quad_mask |= 8u;  else if (nb3 == 1u) emit_mask |= 8u;
+            if (nb4 == 0u) full_quad_mask |= 16u; else if (nb4 == 1u) emit_mask |= 16u;
+            if (nb5 == 0u) full_quad_mask |= 32u; else if (nb5 == 1u) emit_mask |= 32u;
+        }
+    }
+
+    // 1. Directly emit maximal 32x32 quads for solid faces bordering air / world bounds
+    if (subgroupAny(full_quad_mask != 0u)) {
+        uint qcnt = uint(bitCount(full_quad_mask));
+        uint qoff = subgroupExclusiveAdd(qcnt);
+        uint qtot = subgroupAdd(qcnt);
+        uint qbase = 0u;
+        if (subgroupElect()) {
+            qbase = atomicAdd(quad_count, qtot);
+        }
+        qbase = subgroupBroadcastFirst(qbase);
+
+        uint m = full_quad_mask;
+        uint dst = qbase + qoff;
+        while (m != 0u) {
+            uint f = uint(findLSB(m));
+            m &= m - 1u;
+            if (dst < pc.max_total_quads) {
+                output_quads[dst] = uvec2(pack_full_32x32_face(f), chunk_idx);
+            }
+            dst++;
+        }
+    }
+
+    // 2. Append only active (non-empty, non-occluded) face tasks for indirect dispatch
+    if (subgroupAny(emit_mask != 0u)) {
+        uint tcnt = uint(bitCount(emit_mask));
+        uint toff = subgroupExclusiveAdd(tcnt);
+        uint ttot = subgroupAdd(tcnt);
+        uint tbase = 0u;
+        if (subgroupElect()) {
+            tbase = atomicAdd(dispatch_x, ttot);
+        }
+        tbase = subgroupBroadcastFirst(tbase);
+
+        uint solid_flag = (st == 2u) ? 8u : 0u;
+        uint base_task = (chunk_idx << 4u) | solid_flag;
+        uint m = emit_mask;
+        uint dst = tbase + toff;
+        while (m != 0u) {
+            uint f = uint(findLSB(m));
+            m &= m - 1u;
+            active_tasks[dst] = base_task | f;
+            dst++;
+        }
+    }
+}

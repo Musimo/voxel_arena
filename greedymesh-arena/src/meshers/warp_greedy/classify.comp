@@ -1,0 +1,54 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Pass 1: Classify every chunk in 1 single vectorized uvec4 sweep (4 chunks / 128-thread WG, 0 barriers).
+//   0 = 100% empty air  (ZERO greedy-mesh workgroups will ever launch for this chunk!)
+//   1 = partial chunk   (contains internal surface geometry)
+//   2 = 100% solid      (only exposed faces bordering non-solid neighbors need work!)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint chunk_count;
+} pc;
+
+layout(std430, set = 0, binding = 0) restrict readonly buffer ChunksUvec4 {
+    uvec4 chunks_v4[];
+};
+
+layout(std430, set = 0, binding = 1) restrict writeonly buffer ChunkState {
+    uint chunk_state[];
+};
+
+void main() {
+    uint warp_in_wg = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint chunk_idx = gl_WorkGroupID.x * 4u + warp_in_wg;
+    if (chunk_idx >= pc.chunk_count) {
+        return;
+    }
+
+    uint base = chunk_idx * 256u + lane;
+    uvec4 v0 = chunks_v4[base];
+    uvec4 v1 = chunks_v4[base + 32u];
+    uvec4 v2 = chunks_v4[base + 64u];
+    uvec4 v3 = chunks_v4[base + 96u];
+    uvec4 v4 = chunks_v4[base + 128u];
+    uvec4 v5 = chunks_v4[base + 160u];
+    uvec4 v6 = chunks_v4[base + 192u];
+    uvec4 v7 = chunks_v4[base + 224u];
+
+    uvec4 or_v  = v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7;
+    uvec4 and_v = v0 & v1 & v2 & v3 & v4 & v5 & v6 & v7;
+
+    uint lo_or  = or_v.x | or_v.y | or_v.z | or_v.w;
+    uint lo_and = and_v.x & and_v.y & and_v.z & and_v.w;
+
+    uint w_or  = subgroupOr(lo_or);
+    uint w_and = subgroupAnd(lo_and);
+
+    if (lane == 0u) {
+        chunk_state[chunk_idx] = (w_or == 0u) ? 0u : ((w_and == 0xFFFFFFFFu) ? 2u : 1u);
+    }
+}

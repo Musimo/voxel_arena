@@ -1,0 +1,615 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// 1 warp (32 threads) per (chunk, face) -> ZERO workgroup barrier()s!
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint size_x;
+    uint size_y;
+    uint size_z;
+    uint max_total_quads;
+} pc;
+
+layout(std430, set = 0, binding = 0) restrict readonly buffer ChunksU32 {
+    uint chunks[];
+};
+
+layout(std430, set = 0, binding = 1) restrict writeonly buffer OutputQuads {
+    uvec2 output_quads[];
+};
+
+layout(std430, set = 0, binding = 2) restrict buffer Counter {
+    uint quad_count;
+};
+
+layout(std430, set = 0, binding = 3) restrict readonly buffer ActiveTasks {
+    uint active_tasks[];
+};
+
+// EXACTLY 4,096 bytes (4.00 KB) of shared memory per workgroup!
+shared uint s_face[1024];
+
+uint transpose32x32(uint v, uint lane) {
+    {
+        uint p = subgroupShuffleXor(v, 1u);
+        uint m = 0x55555555u;
+        v = ((lane & 1u) == 0u)
+            ? ((v & m) | ((p & m) << 1u))
+            : ((v & ~m) | ((p & ~m) >> 1u));
+    }
+    {
+        uint p = subgroupShuffleXor(v, 2u);
+        uint m = 0x33333333u;
+        v = ((lane & 2u) == 0u)
+            ? ((v & m) | ((p & m) << 2u))
+            : ((v & ~m) | ((p & ~m) >> 2u));
+    }
+    {
+        uint p = subgroupShuffleXor(v, 4u);
+        uint m = 0x0F0F0F0Fu;
+        v = ((lane & 4u) == 0u)
+            ? ((v & m) | ((p & m) << 4u))
+            : ((v & ~m) | ((p & ~m) >> 4u));
+    }
+    {
+        uint p = subgroupShuffleXor(v, 8u);
+        uint m = 0x00FF00FFu;
+        v = ((lane & 8u) == 0u)
+            ? ((v & m) | ((p & m) << 8u))
+            : ((v & ~m) | ((p & ~m) >> 8u));
+    }
+    {
+        uint p = subgroupShuffleXor(v, 16u);
+        uint m = 0x0000FFFFu;
+        v = ((lane & 16u) == 0u)
+            ? ((v & m) | ((p & m) << 16u))
+            : ((v & ~m) | ((p & ~m) >> 16u));
+    }
+    return v;
+}
+
+void store_y_row(uint m, uint z, uint lane, inout uint my_u_mask) {
+    uint m_or = subgroupOr(m);
+    if (m_or != 0u) {
+        if ((m_or & (m_or - 1u)) == 0u) {
+            // Single Y-level exposed in this row -> 1 ballot, skips transpose32x32!
+            uint y = findLSB(m_or);
+            uint xmask = subgroupBallot(m != 0u).x;
+            if (lane == y) {
+                s_face[z * 32u + y] = xmask;
+                my_u_mask |= (1u << z);
+            }
+        } else {
+            uint t = transpose32x32(m, lane);
+            if (t != 0u) {
+                s_face[z * 32u + lane] = t;
+                my_u_mask |= (1u << z);
+            }
+        }
+    }
+}
+
+// 100% coalesced 8-layer register flush (up to 256 quads / 2 KB burst per atomicAdd!)
+void flush_reg_buf(
+    uint lane, uint qn,
+    uint q0, uint q1, uint q2, uint q3,
+    uint q4, uint q5, uint q6, uint q7,
+    uint chunk_idx
+) {
+    // Ultra-fast path: all 32 lanes full -> ZERO ballots, 1 atomicAdd, 8 coalesced stores!
+    if (subgroupAll(qn == 8u)) {
+        uint gbase = 0u;
+        if (lane == 0u) {
+            gbase = atomicAdd(quad_count, 256u);
+        }
+        gbase = subgroupBroadcastFirst(gbase);
+        if (gbase + 256u <= pc.max_total_quads) {
+            output_quads[gbase + lane]        = uvec2(q0, chunk_idx);
+            output_quads[gbase + 32u + lane]  = uvec2(q1, chunk_idx);
+            output_quads[gbase + 64u + lane]  = uvec2(q2, chunk_idx);
+            output_quads[gbase + 96u + lane]  = uvec2(q3, chunk_idx);
+            output_quads[gbase + 128u + lane] = uvec2(q4, chunk_idx);
+            output_quads[gbase + 160u + lane] = uvec2(q5, chunk_idx);
+            output_quads[gbase + 192u + lane] = uvec2(q6, chunk_idx);
+            output_quads[gbase + 224u + lane] = uvec2(q7, chunk_idx);
+        } else {
+            if (gbase + lane < pc.max_total_quads)        output_quads[gbase + lane]        = uvec2(q0, chunk_idx);
+            if (gbase + 32u + lane < pc.max_total_quads)  output_quads[gbase + 32u + lane]  = uvec2(q1, chunk_idx);
+            if (gbase + 64u + lane < pc.max_total_quads)  output_quads[gbase + 64u + lane]  = uvec2(q2, chunk_idx);
+            if (gbase + 96u + lane < pc.max_total_quads)  output_quads[gbase + 96u + lane]  = uvec2(q3, chunk_idx);
+            if (gbase + 128u + lane < pc.max_total_quads) output_quads[gbase + 128u + lane] = uvec2(q4, chunk_idx);
+            if (gbase + 160u + lane < pc.max_total_quads) output_quads[gbase + 160u + lane] = uvec2(q5, chunk_idx);
+            if (gbase + 192u + lane < pc.max_total_quads) output_quads[gbase + 192u + lane] = uvec2(q6, chunk_idx);
+            if (gbase + 224u + lane < pc.max_total_quads) output_quads[gbase + 224u + lane] = uvec2(q7, chunk_idx);
+        }
+        return;
+    }
+
+    uint b0 = subgroupBallot(qn > 0u).x;
+    uint n0 = bitCount(b0);
+    if (n0 == 0u) return;
+
+    uint b1 = 0u, b2 = 0u, b3 = 0u, b4 = 0u, b5 = 0u, b6 = 0u, b7 = 0u;
+    uint n1 = 0u, n2 = 0u, n3 = 0u, n4 = 0u, n5 = 0u, n6 = 0u, n7 = 0u;
+
+    b1 = subgroupBallot(qn > 1u).x; n1 = bitCount(b1);
+    if (n1 > 0u) {
+        b2 = subgroupBallot(qn > 2u).x; n2 = bitCount(b2);
+        if (n2 > 0u) {
+            b3 = subgroupBallot(qn > 3u).x; n3 = bitCount(b3);
+            if (n3 > 0u) {
+                b4 = subgroupBallot(qn > 4u).x; n4 = bitCount(b4);
+                if (n4 > 0u) {
+                    b5 = subgroupBallot(qn > 5u).x; n5 = bitCount(b5);
+                    if (n5 > 0u) {
+                        b6 = subgroupBallot(qn > 6u).x; n6 = bitCount(b6);
+                        if (n6 > 0u) {
+                            b7 = subgroupBallot(qn > 7u).x; n7 = bitCount(b7);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    uint total = n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+    uint gbase = 0u;
+    if (lane == 0u) {
+        gbase = atomicAdd(quad_count, total);
+    }
+    gbase = subgroupBroadcastFirst(gbase);
+
+    uint lt_mask = (1u << lane) - 1u;
+    uint off = gbase;
+    if (gbase + total <= pc.max_total_quads) {
+        if (qn > 0u) output_quads[off + bitCount(b0 & lt_mask)] = uvec2(q0, chunk_idx);
+        off += n0; if (n1 == 0u) return;
+        if (qn > 1u) output_quads[off + bitCount(b1 & lt_mask)] = uvec2(q1, chunk_idx);
+        off += n1; if (n2 == 0u) return;
+        if (qn > 2u) output_quads[off + bitCount(b2 & lt_mask)] = uvec2(q2, chunk_idx);
+        off += n2; if (n3 == 0u) return;
+        if (qn > 3u) output_quads[off + bitCount(b3 & lt_mask)] = uvec2(q3, chunk_idx);
+        off += n3; if (n4 == 0u) return;
+        if (qn > 4u) output_quads[off + bitCount(b4 & lt_mask)] = uvec2(q4, chunk_idx);
+        off += n4; if (n5 == 0u) return;
+        if (qn > 5u) output_quads[off + bitCount(b5 & lt_mask)] = uvec2(q5, chunk_idx);
+        off += n5; if (n6 == 0u) return;
+        if (qn > 6u) output_quads[off + bitCount(b6 & lt_mask)] = uvec2(q6, chunk_idx);
+        off += n6; if (n7 == 0u) return;
+        if (qn > 7u) output_quads[off + bitCount(b7 & lt_mask)] = uvec2(q7, chunk_idx);
+    } else {
+        if (qn > 0u) { uint i = off + bitCount(b0 & lt_mask); if (i < pc.max_total_quads) output_quads[i] = uvec2(q0, chunk_idx); }
+        off += n0; if (n1 == 0u) return;
+        if (qn > 1u) { uint i = off + bitCount(b1 & lt_mask); if (i < pc.max_total_quads) output_quads[i] = uvec2(q1, chunk_idx); }
+        off += n1; if (n2 == 0u) return;
+        if (qn > 2u) { uint i = off + bitCount(b2 & lt_mask); if (i < pc.max_total_quads) output_quads[i] = uvec2(q2, chunk_idx); }
+        off += n2; if (n3 == 0u) return;
+        if (qn > 3u) { uint i = off + bitCount(b3 & lt_mask); if (i < pc.max_total_quads) output_quads[i] = uvec2(q3, chunk_idx); }
+        off += n3; if (n4 == 0u) return;
+        if (qn > 4u) { uint i = off + bitCount(b4 & lt_mask); if (i < pc.max_total_quads) output_quads[i] = uvec2(q4, chunk_idx); }
+        off += n4; if (n5 == 0u) return;
+        if (qn > 5u) { uint i = off + bitCount(b5 & lt_mask); if (i < pc.max_total_quads) output_quads[i] = uvec2(q5, chunk_idx); }
+        off += n5; if (n6 == 0u) return;
+        if (qn > 6u) { uint i = off + bitCount(b6 & lt_mask); if (i < pc.max_total_quads) output_quads[i] = uvec2(q6, chunk_idx); }
+        off += n6; if (n7 == 0u) return;
+        if (qn > 7u) { uint i = off + bitCount(b7 & lt_mask); if (i < pc.max_total_quads) output_quads[i] = uvec2(q7, chunk_idx); }
+    }
+}
+
+void main() {
+    uint task = active_tasks[gl_WorkGroupID.x];
+    uint chunk_idx = task >> 4u;
+    bool is_solid = ((task & 8u) != 0u);
+    uint face = task & 7u; // 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
+    uint lane = gl_LocalInvocationID.x;
+
+    uint syz = pc.size_y * pc.size_z;
+    uint cx = chunk_idx / syz;
+    uint rem = chunk_idx - cx * syz;
+    uint cy = rem / pc.size_z;
+    uint cz = rem - cy * pc.size_z;
+
+    uint chunk_base = chunk_idx * 1024u;
+    uint my_u_mask = 0u;
+
+    // =========================================================================
+    // STEP 1A: Fast border-only path for 100% solid chunks facing a partial neighbor
+    //          (reads ONLY the neighbor's 1 touching slice — ZERO reads of current chunk!)
+    // =========================================================================
+    if (is_solid) {
+        if (face == 0u) {
+            uint nb = chunks[(chunk_idx + syz) * 1024u + lane * 32u];
+            uint m = ~nb;
+            if (m != 0u) s_face[lane * 32u + 31u] = m;
+            uint mask31 = subgroupBallot(m != 0u).x;
+            if (lane == 31u) my_u_mask = mask31;
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        } else if (face == 1u) {
+            uint nb = chunks[(chunk_idx - syz) * 1024u + lane * 32u + 31u];
+            uint m = ~nb;
+            if (m != 0u) s_face[lane * 32u] = m;
+            uint mask0 = subgroupBallot(m != 0u).x;
+            if (lane == 0u) my_u_mask = mask0;
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        } else if (face == 2u) {
+            uint yp_base = (chunk_idx + pc.size_z) * 1024u;
+            for (uint z = 0u; z < 32u; z += 4u) {
+                uint base = yp_base + z * 32u + lane;
+                uint c0 = chunks[base];
+                uint c1 = chunks[base + 32u];
+                uint c2 = chunks[base + 64u];
+                uint c3 = chunks[base + 96u];
+                uint m0 = subgroupBallot((c0 & 1u) == 0u).x;
+                uint m1 = subgroupBallot((c1 & 1u) == 0u).x;
+                uint m2 = subgroupBallot((c2 & 1u) == 0u).x;
+                uint m3 = subgroupBallot((c3 & 1u) == 0u).x;
+                if (lane == 31u) {
+                    if (m0 != 0u) { s_face[z * 32u + 31u] = m0; my_u_mask |= (1u << z); }
+                    if (m1 != 0u) { s_face[(z + 1u) * 32u + 31u] = m1; my_u_mask |= (1u << (z + 1u)); }
+                    if (m2 != 0u) { s_face[(z + 2u) * 32u + 31u] = m2; my_u_mask |= (1u << (z + 2u)); }
+                    if (m3 != 0u) { s_face[(z + 3u) * 32u + 31u] = m3; my_u_mask |= (1u << (z + 3u)); }
+                }
+            }
+        } else if (face == 3u) {
+            uint yn_base = (chunk_idx - pc.size_z) * 1024u;
+            for (uint z = 0u; z < 32u; z += 4u) {
+                uint base = yn_base + z * 32u + lane;
+                uint c0 = chunks[base];
+                uint c1 = chunks[base + 32u];
+                uint c2 = chunks[base + 64u];
+                uint c3 = chunks[base + 96u];
+                uint m0 = subgroupBallot((c0 & 0x80000000u) == 0u).x;
+                uint m1 = subgroupBallot((c1 & 0x80000000u) == 0u).x;
+                uint m2 = subgroupBallot((c2 & 0x80000000u) == 0u).x;
+                uint m3 = subgroupBallot((c3 & 0x80000000u) == 0u).x;
+                if (lane == 0u) {
+                    if (m0 != 0u) { s_face[z * 32u] = m0; my_u_mask |= (1u << z); }
+                    if (m1 != 0u) { s_face[(z + 1u) * 32u] = m1; my_u_mask |= (1u << (z + 1u)); }
+                    if (m2 != 0u) { s_face[(z + 2u) * 32u] = m2; my_u_mask |= (1u << (z + 2u)); }
+                    if (m3 != 0u) { s_face[(z + 3u) * 32u] = m3; my_u_mask |= (1u << (z + 3u)); }
+                }
+            }
+        } else if (face == 4u) {
+            uint nb = chunks[(chunk_idx + 1u) * 1024u + lane];
+            uint m = ~nb;
+            if (m != 0u) s_face[lane * 32u + (31u ^ lane)] = m;
+            uint mask31 = subgroupBallot(m != 0u).x;
+            if (lane == 31u) my_u_mask = mask31;
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        } else {
+            uint nb = chunks[(chunk_idx - 1u) * 1024u + 31u * 32u + lane];
+            uint m = ~nb;
+            if (m != 0u) s_face[lane * 32u + lane] = m;
+            uint mask0 = subgroupBallot(m != 0u).x;
+            if (lane == 0u) my_u_mask = mask0;
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    } else
+    // =========================================================================
+    // STEP 1B: 4x-unrolled MLP face mask builders with lazy border neighbor loads
+    // =========================================================================
+    if (face == 0u) {
+        for (uint z = 0u; z < 32u; z += 4u) {
+            uint base = chunk_base + z * 32u + lane;
+            uint c0 = chunks[base];
+            uint c1 = chunks[base + 32u];
+            uint c2 = chunks[base + 64u];
+            uint c3 = chunks[base + 96u];
+            if (subgroupAll((c0 | c1 | c2 | c3) == 0u)) continue;
+
+            if (subgroupAny(c0 != 0u)) {
+                uint xp = subgroupShuffleDown(c0, 1u);
+                uint m = (lane == 31u) ? c0 : (c0 & ~xp);
+                if (m != 0u) { s_face[z * 32u + lane] = m; my_u_mask |= (1u << z); }
+            }
+            if (subgroupAny(c1 != 0u)) {
+                uint xp = subgroupShuffleDown(c1, 1u);
+                uint m = (lane == 31u) ? c1 : (c1 & ~xp);
+                if (m != 0u) { s_face[(z + 1u) * 32u + lane] = m; my_u_mask |= (1u << (z + 1u)); }
+            }
+            if (subgroupAny(c2 != 0u)) {
+                uint xp = subgroupShuffleDown(c2, 1u);
+                uint m = (lane == 31u) ? c2 : (c2 & ~xp);
+                if (m != 0u) { s_face[(z + 2u) * 32u + lane] = m; my_u_mask |= (1u << (z + 2u)); }
+            }
+            if (subgroupAny(c3 != 0u)) {
+                uint xp = subgroupShuffleDown(c3, 1u);
+                uint m = (lane == 31u) ? c3 : (c3 & ~xp);
+                if (m != 0u) { s_face[(z + 3u) * 32u + lane] = m; my_u_mask |= (1u << (z + 3u)); }
+            }
+        }
+        uint bmask = subgroupShuffle(my_u_mask, 31u);
+        if (bmask != 0u && (cx + 1u < pc.size_x)) {
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            uint m31 = 0u;
+            if ((bmask & (1u << lane)) != 0u) {
+                uint nb = chunks[(chunk_idx + syz) * 1024u + lane * 32u];
+                m31 = s_face[lane * 32u + 31u] & ~nb;
+                if (m31 != 0u) {
+                    s_face[lane * 32u + 31u] = m31;
+                }
+            }
+            uint new_mask = subgroupBallot(m31 != 0u).x;
+            if (lane == 31u) {
+                my_u_mask = new_mask;
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    } else if (face == 1u) {
+        for (uint z = 0u; z < 32u; z += 4u) {
+            uint base = chunk_base + z * 32u + lane;
+            uint c0 = chunks[base];
+            uint c1 = chunks[base + 32u];
+            uint c2 = chunks[base + 64u];
+            uint c3 = chunks[base + 96u];
+            if (subgroupAll((c0 | c1 | c2 | c3) == 0u)) continue;
+
+            if (subgroupAny(c0 != 0u)) {
+                uint xm = subgroupShuffleUp(c0, 1u);
+                uint m = (lane == 0u) ? c0 : (c0 & ~xm);
+                if (m != 0u) { s_face[z * 32u + lane] = m; my_u_mask |= (1u << z); }
+            }
+            if (subgroupAny(c1 != 0u)) {
+                uint xm = subgroupShuffleUp(c1, 1u);
+                uint m = (lane == 0u) ? c1 : (c1 & ~xm);
+                if (m != 0u) { s_face[(z + 1u) * 32u + lane] = m; my_u_mask |= (1u << (z + 1u)); }
+            }
+            if (subgroupAny(c2 != 0u)) {
+                uint xm = subgroupShuffleUp(c2, 1u);
+                uint m = (lane == 0u) ? c2 : (c2 & ~xm);
+                if (m != 0u) { s_face[(z + 2u) * 32u + lane] = m; my_u_mask |= (1u << (z + 2u)); }
+            }
+            if (subgroupAny(c3 != 0u)) {
+                uint xm = subgroupShuffleUp(c3, 1u);
+                uint m = (lane == 0u) ? c3 : (c3 & ~xm);
+                if (m != 0u) { s_face[(z + 3u) * 32u + lane] = m; my_u_mask |= (1u << (z + 3u)); }
+            }
+        }
+        uint bmask = subgroupShuffle(my_u_mask, 0u);
+        if (bmask != 0u && (cx > 0u)) {
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            uint m0 = 0u;
+            if ((bmask & (1u << lane)) != 0u) {
+                uint nb = chunks[(chunk_idx - syz) * 1024u + lane * 32u + 31u];
+                m0 = s_face[lane * 32u] & ~nb;
+                if (m0 != 0u) {
+                    s_face[lane * 32u] = m0;
+                }
+            }
+            uint new_mask = subgroupBallot(m0 != 0u).x;
+            if (lane == 0u) {
+                my_u_mask = new_mask;
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    } else if (face == 2u) {
+        bool has_yp = (cy + 1u < pc.size_y);
+        uint yp_base = (chunk_idx + pc.size_z) * 1024u;
+        for (uint z = 0u; z < 32u; z += 4u) {
+            uint base = chunk_base + z * 32u + lane;
+            uint c0 = chunks[base];
+            uint c1 = chunks[base + 32u];
+            uint c2 = chunks[base + 64u];
+            uint c3 = chunks[base + 96u];
+            uint cor = c0 | c1 | c2 | c3;
+            if (subgroupAll(cor == 0u)) continue;
+
+            uint ab0 = 0u, ab1 = 0u, ab2 = 0u, ab3 = 0u;
+            if (has_yp && subgroupAny((cor & 0x80000000u) != 0u)) {
+                uint ypb = yp_base + z * 32u + lane;
+                if ((c0 & 0x80000000u) != 0u) ab0 = (chunks[ypb] & 1u) << 31u;
+                if ((c1 & 0x80000000u) != 0u) ab1 = (chunks[ypb + 32u] & 1u) << 31u;
+                if ((c2 & 0x80000000u) != 0u) ab2 = (chunks[ypb + 64u] & 1u) << 31u;
+                if ((c3 & 0x80000000u) != 0u) ab3 = (chunks[ypb + 96u] & 1u) << 31u;
+            }
+            if (subgroupAny(c0 != 0u)) store_y_row(c0 & ~((c0 >> 1u) | ab0), z, lane, my_u_mask);
+            if (subgroupAny(c1 != 0u)) store_y_row(c1 & ~((c1 >> 1u) | ab1), z + 1u, lane, my_u_mask);
+            if (subgroupAny(c2 != 0u)) store_y_row(c2 & ~((c2 >> 1u) | ab2), z + 2u, lane, my_u_mask);
+            if (subgroupAny(c3 != 0u)) store_y_row(c3 & ~((c3 >> 1u) | ab3), z + 3u, lane, my_u_mask);
+        }
+    } else if (face == 3u) {
+        bool has_yn = (cy > 0u);
+        uint yn_base = (chunk_idx - pc.size_z) * 1024u;
+        for (uint z = 0u; z < 32u; z += 4u) {
+            uint base = chunk_base + z * 32u + lane;
+            uint c0 = chunks[base];
+            uint c1 = chunks[base + 32u];
+            uint c2 = chunks[base + 64u];
+            uint c3 = chunks[base + 96u];
+            uint cor = c0 | c1 | c2 | c3;
+            if (subgroupAll(cor == 0u)) continue;
+
+            uint bl0 = 0u, bl1 = 0u, bl2 = 0u, bl3 = 0u;
+            if (has_yn && subgroupAny((cor & 1u) != 0u)) {
+                uint ynb = yn_base + z * 32u + lane;
+                if ((c0 & 1u) != 0u) bl0 = chunks[ynb] >> 31u;
+                if ((c1 & 1u) != 0u) bl1 = chunks[ynb + 32u] >> 31u;
+                if ((c2 & 1u) != 0u) bl2 = chunks[ynb + 64u] >> 31u;
+                if ((c3 & 1u) != 0u) bl3 = chunks[ynb + 96u] >> 31u;
+            }
+            if (subgroupAny(c0 != 0u)) store_y_row(c0 & ~((c0 << 1u) | bl0), z, lane, my_u_mask);
+            if (subgroupAny(c1 != 0u)) store_y_row(c1 & ~((c1 << 1u) | bl1), z + 1u, lane, my_u_mask);
+            if (subgroupAny(c2 != 0u)) store_y_row(c2 & ~((c2 << 1u) | bl2), z + 2u, lane, my_u_mask);
+            if (subgroupAny(c3 != 0u)) store_y_row(c3 & ~((c3 << 1u) | bl3), z + 3u, lane, my_u_mask);
+        }
+    } else if (face == 4u) {
+        bool has_zp = (cz + 1u < pc.size_z);
+        uint zp_base = (chunk_idx + 1u) * 1024u;
+        uint curr = chunks[chunk_base + lane];
+        for (uint z = 0u; z < 32u; z += 4u) {
+            uint base = chunk_base + (z + 1u) * 32u + lane;
+            uint c1 = chunks[base];
+            uint c2 = chunks[base + 32u];
+            uint c3 = chunks[base + 64u];
+            uint c4 = (z < 28u)
+                ? chunks[base + 96u]
+                : ((has_zp && subgroupAny(c3 != 0u)) ? chunks[zp_base + lane] : 0u);
+
+            if (subgroupAny((curr | c1 | c2 | c3) != 0u)) {
+                uint m0 = curr & ~c1;
+                if (m0 != 0u) s_face[lane * 32u + (z ^ lane)] = m0;
+                uint h0 = subgroupBallot(m0 != 0u).x;
+                if (lane == z) my_u_mask = h0;
+
+                uint m1 = c1 & ~c2;
+                if (m1 != 0u) s_face[lane * 32u + ((z + 1u) ^ lane)] = m1;
+                uint h1 = subgroupBallot(m1 != 0u).x;
+                if (lane == z + 1u) my_u_mask = h1;
+
+                uint m2 = c2 & ~c3;
+                if (m2 != 0u) s_face[lane * 32u + ((z + 2u) ^ lane)] = m2;
+                uint h2 = subgroupBallot(m2 != 0u).x;
+                if (lane == z + 2u) my_u_mask = h2;
+
+                uint m3 = c3 & ~c4;
+                if (m3 != 0u) s_face[lane * 32u + ((z + 3u) ^ lane)] = m3;
+                uint h3 = subgroupBallot(m3 != 0u).x;
+                if (lane == z + 3u) my_u_mask = h3;
+            }
+            curr = c4;
+        }
+        if (subgroupAll(my_u_mask == 0u)) return;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    } else {
+        uint prev = 0u;
+        for (uint z = 0u; z < 32u; z += 4u) {
+            uint base = chunk_base + z * 32u + lane;
+            uint c0 = chunks[base];
+            uint c1 = chunks[base + 32u];
+            uint c2 = chunks[base + 64u];
+            uint c3 = chunks[base + 96u];
+            if (z == 0u && cz > 0u && subgroupAny(c0 != 0u)) {
+                prev = chunks[(chunk_idx - 1u) * 1024u + 31u * 32u + lane];
+            }
+            if (subgroupAny((c0 | c1 | c2 | c3) != 0u)) {
+                uint m0 = c0 & ~prev;
+                if (m0 != 0u) s_face[lane * 32u + (z ^ lane)] = m0;
+                uint h0 = subgroupBallot(m0 != 0u).x;
+                if (lane == z) my_u_mask = h0;
+
+                uint m1 = c1 & ~c0;
+                if (m1 != 0u) s_face[lane * 32u + ((z + 1u) ^ lane)] = m1;
+                uint h1 = subgroupBallot(m1 != 0u).x;
+                if (lane == z + 1u) my_u_mask = h1;
+
+                uint m2 = c2 & ~c1;
+                if (m2 != 0u) s_face[lane * 32u + ((z + 2u) ^ lane)] = m2;
+                uint h2 = subgroupBallot(m2 != 0u).x;
+                if (lane == z + 2u) my_u_mask = h2;
+
+                uint m3 = c3 & ~c2;
+                if (m3 != 0u) s_face[lane * 32u + ((z + 3u) ^ lane)] = m3;
+                uint h3 = subgroupBallot(m3 != 0u).x;
+                if (lane == z + 3u) my_u_mask = h3;
+            }
+            prev = c3;
+        }
+        if (subgroupAll(my_u_mask == 0u)) return;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+
+    if (subgroupAll(my_u_mask == 0u)) {
+        return;
+    }
+
+    // =========================================================================
+    // STEP 2: 8-Quad Register-Buffered Async Per-Slice Greedy Mesher
+    //         Dead-store elimination + branchless shift-packing
+    // =========================================================================
+    bool is_y = (face == 2u || face == 3u);
+    bool is_z = (face >= 4u);
+    uint swiz_mask  = is_z ? 31u : 0u;
+    uint base_pack  = (face << 25u) | (is_y ? (lane << 5u) : (is_z ? (lane << 10u) : lane));
+    uint u_shift    = is_z ? 0u : 10u;
+    uint v_shift    = is_y ? 0u : 5u;
+    uint span_shift = is_y ? 20u : 15u;
+    uint len_shift  = is_y ? 15u : 20u;
+
+    uint bits = 0u;
+    uint u = 0u;
+    uint u_pack = base_pack;
+    if (my_u_mask != 0u) {
+        u = findLSB(my_u_mask);
+        my_u_mask &= my_u_mask - 1u;
+        bits = s_face[u * 32u + (lane ^ (u & swiz_mask))];
+        u_pack = base_pack | (u << u_shift);
+    }
+
+    while (subgroupAny(bits != 0u)) {
+        uint q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
+        uint q4 = 0u, q5 = 0u, q6 = 0u, q7 = 0u;
+        uint qn = 0u;
+
+        while (bits != 0u && qn < 8u) {
+            uint lowbit    = bits & (~bits + 1u);
+            uint next_zero = bits + lowbit;
+            uint run_mask  = bits & ~next_zero;
+            bits          &= next_zero;
+            uint v         = findLSB(lowbit);
+            uint len       = bitCount(run_mask);
+            uint span      = 1u;
+
+            if (u < 31u) {
+                uint nu = u + 1u;
+                uint row_bit = 1u << nu;
+                while ((my_u_mask & row_bit) != 0u) {
+                    uint addr = nu * 32u + (lane ^ (nu & swiz_mask));
+                    uint next_row = s_face[addr];
+                    if ((next_row & run_mask) != run_mask) break;
+                    next_row &= ~run_mask;
+                    if (next_row == 0u) {
+                        my_u_mask &= ~row_bit;
+                    } else {
+                        s_face[addr] = next_row;
+                    }
+                    span++;
+                    nu++;
+                    if (nu == 32u) break;
+                    row_bit <<= 1u;
+                }
+            }
+            uint packed = u_pack
+                | (v << v_shift)
+                | ((span - 1u) << span_shift)
+                | ((len - 1u) << len_shift);
+
+            if (qn < 4u) {
+                if (qn == 0u) q0 = packed;
+                else if (qn == 1u) q1 = packed;
+                else if (qn == 2u) q2 = packed;
+                else q3 = packed;
+            } else {
+                if (qn == 4u) q4 = packed;
+                else if (qn == 5u) q5 = packed;
+                else if (qn == 6u) q6 = packed;
+                else q7 = packed;
+            }
+            qn++;
+
+            if (bits == 0u && my_u_mask != 0u) {
+                u = findLSB(my_u_mask);
+                my_u_mask &= my_u_mask - 1u;
+                bits = s_face[u * 32u + (lane ^ (u & swiz_mask))];
+                u_pack = base_pack | (u << u_shift);
+            }
+        }
+
+        flush_reg_buf(lane, qn, q0, q1, q2, q3, q4, q5, q6, q7, chunk_idx);
+    }
+}

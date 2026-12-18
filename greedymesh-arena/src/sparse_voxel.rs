@@ -40,14 +40,110 @@ use vulkano::{
 
 use crate::animations::mesh_voxelizer::MeshVoxelizerAnimation;
 use crate::shaders::{
-    lunar_bake_base, lunar_bake_live, sparse_clear, sparse_deform, sparse_greedy,
-    sparse_lunar_cull, sparse_lunar_fill, sparse_resolve, sparse_voxelize,
+    lunar_bake_base, lunar_bake_detail, lunar_bake_live, sparse_clear, sparse_clipmap_maintain,
+    sparse_deform, sparse_greedy, sparse_lunar_cull, sparse_lunar_fill, sparse_resolve,
+    sparse_voxelize,
 };
 use crate::types::{ChunkGpuData, GpuWorldBuffers, QuadData, WorldDimensions};
 
-/// Maximum virtual chunks supported by the O(1) page table (33.5M chunks = 128 MB page table,
+/// Maximum virtual chunks supported by the O(1) single-LOD page table (33.5M chunks = 128 MB,
 /// covering up to ~320x320x320 chunks = 10,240^3 = 1.07 TRILLION virtual voxels!).
 pub const MAX_SPARSE_VIRTUAL_CHUNKS: usize = 33_554_432;
+/// Maximum virtual chunks when GPU Multi-LOD Clipmap is active (~2,000,000^3 chunks = 64M^3 voxels -> 1:1 REAL MOON Ø3.47Mv & super-planetary scale!).
+pub const MAX_SPARSE_LOD_VIRTUAL_CHUNKS: usize = 8_000_000_000_000_000_000;
+/// GPU Clipmap Multi-LOD layout: 16 nested levels (LOD base..base+15), fixed 128^3 chunks/level = 128.0 MB total!
+/// Header (`CLIPMAP_HEADER_U32S = 304` u32s = 1.22 KB) stores f64-exact Floating-Origin offsets, i64 hole_min,
+/// packed toroidal `min_mod128`, f64 planet vectors, and live 5-plane camera frustum for `sparse_greedy`.
+pub const CLIPMAP_NUM_LODS: usize = 16;
+pub const CLIPMAP_DIM: usize = 128;
+pub const CLIPMAP_HEADER_U32S: usize = 304;
+pub const CLIPMAP_PAGE_TABLE_U32S: usize =
+    CLIPMAP_HEADER_U32S + CLIPMAP_NUM_LODS * CLIPMAP_DIM * CLIPMAP_DIM * CLIPMAP_DIM;
+pub const CLIPMAP_XZ_SLOTS: usize = CLIPMAP_NUM_LODS * CLIPMAP_DIM * CLIPMAP_DIM;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClipmapLodConfig {
+    /// High-precision `f64` camera position in world voxels (exact up to 1 light-year = 9e15 m!).
+    pub cam_vox_d: glam::DVec3,
+    /// Optional `f64` model center in world voxels (None -> use `dims` grid center).
+    pub model_center_d: Option<glam::DVec3>,
+    /// Optional `f64` model scale in voxels (None -> use `model_mat` scale; supports up to 2e14 m!).
+    pub scale_vox_d: Option<f64>,
+    pub clip_half: u32, // even, 16..=64 (e.g. 32 for wide/bombard, 48 for telephoto 42 deg!)
+    /// Optional explicit minimum clipmap LOD level (0 = auto-compute from camera standoff so distant worlds never clip!).
+    pub base_lod: u32,
+    /// Optional 5 inward camera-relative frustum planes `(left, right, bottom, top, near)` for
+    /// GPU Frustum + Sphere-Horizon Culling (`w` = shadow margin scale >= 1.0).
+    pub frustum: Option<([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4])>,
+}
+
+impl ClipmapLodConfig {
+    /// Build a frustum+horizon-culled Floating-Origin clipmap config from live `f64` camera & sun vectors.
+    pub fn with_frustum(
+        cam_vox: glam::Vec3,
+        clip_half: u32,
+        cam_fwd: glam::Vec3,
+        cam_right: glam::Vec3,
+        fov_y_rad: f32,
+        aspect: f32,
+        sun_dir: glam::Vec3,
+    ) -> Self {
+        Self::with_frustum_d(
+            cam_vox.as_dvec3(),
+            None,
+            None,
+            clip_half,
+            cam_fwd,
+            cam_right,
+            fov_y_rad,
+            aspect,
+            sun_dir,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_frustum_d(
+        cam_vox_d: glam::DVec3,
+        model_center_d: Option<glam::DVec3>,
+        scale_vox_d: Option<f64>,
+        clip_half: u32,
+        cam_fwd: glam::Vec3,
+        cam_right: glam::Vec3,
+        fov_y_rad: f32,
+        aspect: f32,
+        sun_dir: glam::Vec3,
+    ) -> Self {
+        let fwd = cam_fwd.normalize_or_zero();
+        let right = cam_right.normalize_or_zero();
+        let up = right.cross(fwd).normalize_or_zero();
+        // Slight +6% FOV safety padding so fast mouse flicks never show an edge gap
+        let tan_y = (fov_y_rad * 0.5).tan() * 1.06;
+        let tan_x = tan_y * aspect.max(0.5);
+        let sun = sun_dir.normalize_or_zero();
+
+        let make_plane = |n: glam::Vec3| -> [f32; 4] {
+            let nu = n.normalize_or_zero();
+            // Planes facing the Sun get extra margin so off-screen crater rims cast exact shadows in-frame
+            let shadow_pad = if nu.dot(sun) < -0.15 { 1.45 } else { 1.0 };
+            [nu.x, nu.y, nu.z, shadow_pad]
+        };
+
+        let left = make_plane(right + fwd * tan_x);
+        let right_p = make_plane(-right + fwd * tan_x);
+        let bottom = make_plane(up + fwd * tan_y);
+        let top = make_plane(-up + fwd * tan_y);
+        let near = make_plane(fwd);
+
+        Self {
+            cam_vox_d,
+            model_center_d,
+            scale_vox_d,
+            clip_half,
+            base_lod: 0,
+            frustum: Some((left, right_p, bottom, top, near)),
+        }
+    }
+}
 /// Maximum active surface chunks in pool_chunks (524,288 * 4 KB = 2.0 GB VRAM).
 pub const MAX_SPARSE_POOL_SLOTS: usize = 524_288;
 /// Maximum SOLID_SENTINEL interior chunk entries (6,291,456 * 16 B = 96 MB max, lazy-grown).
@@ -56,12 +152,16 @@ pub const MAX_SPARSE_SOLID_SLOTS: usize = 6_291_456;
 const MAX_SOLID_POS_SLOTS: usize = 262_144;
 /// Maximum output quads (256M * 8 B = 2.0 GB VRAM on 16 GB GPUs).
 pub const MAX_SPARSE_QUADS: usize = 256_000_000;
-/// Maximum shell chunks per analytic lunar body pass (262K * 16 B = 4 MB VRAM).
-const MAX_LUNAR_SHELL_SLOTS: usize = 262_144;
+/// Maximum per-(chunk, face) MDI draw metadata records (1M * 16 B = 16 MB max, lazy-grown).
+pub const MAX_SPARSE_DRAW_META: usize = 1_048_576;
+/// Maximum shell chunks per analytic lunar body pass (524K * 16 B = 8 MB VRAM).
+const MAX_LUNAR_SHELL_SLOTS: usize = 524_288;
 /// Cubemap heightfield resolutions: 2048^2x6 = 25.1M samples for Moon A/CrateredMoon (~0.9 vox/texel @ 53x!)
 /// and 1024^2x6 = 6.3M samples for Moon B (~1.06 vox/texel @ 53x!).
 const LUNAR_CUBE_RES_A: u32 = 2048;
 const LUNAR_CUBE_RES_B: u32 = 1024;
+/// Seamless tileable 2D lunar detail displacement heightmap (1024x1024 R16F = 2.0 MB VRAM, fits in L2 cache!)
+const LUNAR_DETAIL_RES: u32 = 1024;
 
 struct LunarCubeSet {
     res: u32,
@@ -137,6 +237,16 @@ impl LunarCubeSet {
     }
 }
 
+/// Per-(chunk, face) MDI draw ranges produced directly by `sparse_greedy.comp` for
+/// GPU-Driven Shadow Ortho Culling & Two-Pass Hi-Z Occlusion Culling (Item 2).
+#[derive(Clone)]
+pub struct SparseMdiData {
+    /// `uvec4(first_instance, instance_count, pos_slot, face)` per non-empty (chunk, face).
+    pub draw_meta: Subbuffer<[[u32; 4]]>,
+    pub draw_meta_count: u32,
+    pub max_draw_meta: u32,
+}
+
 pub struct SparseFrameResult {
     pub buffers: GpuWorldBuffers,
     pub vox_time: Duration,
@@ -146,6 +256,54 @@ pub struct SparseFrameResult {
     pub alloc_pool_slots: u32,
     pub solid_interior_chunks: u32,
     pub vram_bytes: usize,
+    /// Exact `f64` Floating Origin subtracted from all GPU `chunk_positions` when Clipmap LOD is active (`DVec3::ZERO` in single-LOD).
+    pub floating_origin_d: glam::DVec3,
+    /// Active base LOD level (`0..40`) chosen for this frame.
+    pub base_lod: u32,
+    /// Per-(chunk, face) MDI ranges for GPU-Driven Shadow & Two-Pass Hi-Z culling (`None` if overflowed).
+    pub mdi: Option<SparseMdiData>,
+}
+
+/// CPU-side state tracker for the Persistent 360-deg Toroidal Clipmap Cache (Item 1).
+#[derive(Clone, Debug)]
+struct ClipmapCacheState {
+    valid: bool,
+    preset_key: (usize, u64, u32, bool, bool),
+    rot_bits: [u32; 9],
+    model_center_d: glam::DVec3,
+    scale_vox_d: f64,
+    clip_half: u32,
+    base_lod: u32,
+    crater_sig: u64,
+    build_cam_dir: glam::DVec3,
+    floating_origin_d: glam::DVec3,
+    min_cs: [glam::I64Vec3; CLIPMAP_NUM_LODS],
+    hole_mins: [glam::I64Vec3; CLIPMAP_NUM_LODS],
+    last_mesh_cam_d: glam::DVec3,
+    last_frustum: Option<([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4])>,
+    last_out_c: [u32; 16],
+}
+
+impl Default for ClipmapCacheState {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            preset_key: (0, 0, 0, false, false),
+            rot_bits: [0; 9],
+            model_center_d: glam::DVec3::ZERO,
+            scale_vox_d: 1.0,
+            clip_half: 0,
+            base_lod: 0,
+            crater_sig: 0,
+            build_cam_dir: glam::DVec3::Y,
+            floating_origin_d: glam::DVec3::ZERO,
+            min_cs: [glam::I64Vec3::ZERO; CLIPMAP_NUM_LODS],
+            hole_mins: [glam::I64Vec3::ZERO; CLIPMAP_NUM_LODS],
+            last_mesh_cam_d: glam::DVec3::ZERO,
+            last_frustum: None,
+            last_out_c: [0; 16],
+        }
+    }
 }
 
 pub struct SparseVoxelPipeline {
@@ -156,6 +314,7 @@ pub struct SparseVoxelPipeline {
     descriptor_set_allocator: Arc<StandardDescriptorSetAllocator>,
 
     clear_pipeline: Arc<ComputePipeline>,
+    maintain_pipeline: Arc<ComputePipeline>,
     deform_pipeline: Arc<ComputePipeline>,
     voxelize_pipeline: Arc<ComputePipeline>,
     resolve_pipeline: Arc<ComputePipeline>,
@@ -174,12 +333,17 @@ pub struct SparseVoxelPipeline {
     max_pool_slots: usize,
     max_solid_slots: usize,
     max_total_quads: usize,
+    max_draw_meta: usize,
 
     // GPU buffers
     page_table: Subbuffer<[u32]>,
+    clipmap_header_staging: Subbuffer<[u32]>,
     pool_chunks: Subbuffer<[u32]>,
     pool_coords: Subbuffer<[[u32; 4]]>,
     chunk_positions: Subbuffer<[ChunkGpuData]>,
+    slot_vox_count: Subbuffer<[u32]>,
+    free_slots: Subbuffer<[u32]>,
+    delta_params_buf: Subbuffer<sparse_clipmap_maintain::DeltaData>,
     xz_seen: Subbuffer<[u32]>,
     active_xz_list: Subbuffer<[u32]>,
     solid_list: Subbuffer<[[u32; 4]]>,
@@ -188,17 +352,21 @@ pub struct SparseVoxelPipeline {
     lunar_params_buf: Subbuffer<sparse_lunar_cull::LunarParams>,
     lunar_cube_a: LunarCubeSet,
     lunar_cube_b: LunarCubeSet,
+    lunar_detail_view: Arc<ImageView>,
     lunar_sampler_linear: Arc<Sampler>,
     lunar_sampler_nearest: Arc<Sampler>,
+    lunar_sampler_repeat: Arc<Sampler>,
     baked_lunar_key: Option<(usize, u64, u32)>,
     counters: Subbuffer<[u32]>,
     counters_readback: Subbuffer<[u32]>,
     indirect_buf: Subbuffer<[DispatchIndirectCommand]>,
     output_quads: Subbuffer<[QuadData]>,
+    draw_meta: Subbuffer<[[u32; 4]]>,
 
     // Cached descriptor sets (invalidated on buffer reallocation / mesh change)
     buf_generation: u64,
     cached_clear_ds: Option<(u64, Arc<DescriptorSet>)>,
+    cached_maintain_ds: Option<(u64, Arc<DescriptorSet>)>,
     cached_deform_ds: Option<(u64, usize, u64, Arc<DescriptorSet>)>,
     cached_resolve_ds: Option<(u64, Arc<DescriptorSet>)>,
     cached_bake_live_ds_a: Option<(u64, usize, Arc<DescriptorSet>)>,
@@ -207,6 +375,7 @@ pub struct SparseVoxelPipeline {
     cached_lunar_fill_ds: Option<(u64, usize, Arc<DescriptorSet>)>,
     cached_greedy_ds: Option<(u64, Arc<DescriptorSet>)>,
     cached_vox_ds: Option<(u64, usize, u64, Arc<DescriptorSet>)>,
+    clipmap_cache: ClipmapCacheState,
 }
 
 impl SparseVoxelPipeline {
@@ -219,6 +388,11 @@ impl SparseVoxelPipeline {
         let clear_pipeline = Self::create_pipeline(
             device.clone(),
             sparse_clear::load(device.clone()).expect("Failed to load sparse_clear"),
+        );
+        let maintain_pipeline = Self::create_pipeline(
+            device.clone(),
+            sparse_clipmap_maintain::load(device.clone())
+                .expect("Failed to load sparse_clipmap_maintain"),
         );
         let deform_pipeline = Self::create_pipeline(
             device.clone(),
@@ -262,20 +436,63 @@ impl SparseVoxelPipeline {
             Default::default(),
         ));
 
-        let virtual_chunks_cap = initial_dims.total_chunks().max(4096).next_multiple_of(4);
-        let xz_cap = (initial_dims.size_x * initial_dims.size_z).max(256);
+        let (virtual_chunks_cap, xz_cap) =
+            if initial_dims.total_chunks() > MAX_SPARSE_VIRTUAL_CHUNKS {
+                (CLIPMAP_PAGE_TABLE_U32S, CLIPMAP_XZ_SLOTS)
+            } else {
+                (
+                    initial_dims.total_chunks().max(4096).next_multiple_of(4),
+                    (initial_dims.size_x * initial_dims.size_z).max(256),
+                )
+            };
         let deformed_verts_cap = 131_072usize;
         let max_pool_slots = 4096usize;
         let max_solid_slots = 4096usize;
         let max_total_quads = 4_000_000usize;
+        let max_draw_meta = 16_384usize;
 
         let page_table = Self::alloc_device_u32(&memory_allocator, virtual_chunks_cap);
+        let clipmap_header_staging = Buffer::from_iter(
+            memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::TRANSFER_SRC,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            vec![0u32; CLIPMAP_HEADER_U32S],
+        )
+        .expect("Failed to allocate clipmap header staging buffer");
         let pool_chunks = Self::alloc_device_u32(&memory_allocator, max_pool_slots * 1024);
         let pool_coords = Self::alloc_device_uvec4(&memory_allocator, max_pool_slots);
         let chunk_positions = Self::alloc_chunk_positions(
             &memory_allocator,
             max_pool_slots + MAX_SOLID_POS_SLOTS,
         );
+        let slot_vox_count = Self::alloc_device_u32(&memory_allocator, max_pool_slots);
+        let free_slots = Self::alloc_device_u32(&memory_allocator, max_pool_slots);
+        let delta_params_buf = Buffer::from_data(
+            memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::UNIFORM_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            sparse_clipmap_maintain::DeltaData {
+                old_min_mod: [[0; 4]; 16],
+                delta_c: [[0; 4]; 16],
+                dirty_boxes: [[0; 4]; 64],
+                header: [0; 4],
+            },
+        )
+        .expect("Failed to allocate sparse delta_params_buf");
         let xz_seen = Self::alloc_device_u32(&memory_allocator, xz_cap * 2);
         let active_xz_list = Self::alloc_device_u32(&memory_allocator, xz_cap);
         let solid_list = Self::alloc_device_uvec4(&memory_allocator, max_solid_slots);
@@ -307,6 +524,12 @@ impl SparseVoxelPipeline {
                 max_solid_slots: max_solid_slots as u32,
                 max_shell_slots: MAX_LUNAR_SHELL_SLOTS as u32,
                 solid_mode: 1,
+                cam_pos_frustum: [0.0; 4],
+                frustum_left: [0.0; 4],
+                frustum_right: [0.0; 4],
+                frustum_bottom: [0.0; 4],
+                frustum_top: [0.0; 4],
+                frustum_near: [0.0; 4],
             },
         )
         .expect("Failed to allocate sparse lunar_params_buf");
@@ -332,10 +555,85 @@ impl SparseVoxelPipeline {
             },
         )
         .expect("Failed to create nearest cubemap sampler");
+        let lunar_sampler_repeat = Sampler::new(
+            device.clone(),
+            SamplerCreateInfo {
+                mag_filter: Filter::Linear,
+                min_filter: Filter::Linear,
+                address_mode: [SamplerAddressMode::Repeat; 3],
+                ..Default::default()
+            },
+        )
+        .expect("Failed to create repeat detail sampler");
+
+        // Allocate & bake ONE 1024x1024 R16F seamless tileable lunar crater+ridge+boulder displacement map (2 MB VRAM!)
+        let detail_img = Image::new(
+            memory_allocator.clone(),
+            ImageCreateInfo {
+                image_type: ImageType::Dim2d,
+                format: Format::R16_SFLOAT,
+                extent: [LUNAR_DETAIL_RES, LUNAR_DETAIL_RES, 1],
+                usage: ImageUsage::STORAGE | ImageUsage::SAMPLED,
+                ..Default::default()
+            },
+            AllocationCreateInfo::default(),
+        )
+        .expect("Failed to allocate lunar detail displacement map");
+        let lunar_detail_view = ImageView::new_default(detail_img)
+            .expect("Failed to create lunar detail image view");
+        {
+            let bake_detail_pipe = Self::create_pipeline(
+                device.clone(),
+                lunar_bake_detail::load(device.clone()).expect("Failed to load lunar_bake_detail"),
+            );
+            let ds = DescriptorSet::new(
+                descriptor_set_allocator.clone(),
+                bake_detail_pipe.layout().set_layouts()[0].clone(),
+                [WriteDescriptorSet::image_view(0, lunar_detail_view.clone())],
+                [],
+            )
+            .unwrap();
+            let mut b = AutoCommandBufferBuilder::primary(
+                command_buffer_allocator.clone(),
+                queue.queue_family_index(),
+                CommandBufferUsage::OneTimeSubmit,
+            )
+            .unwrap();
+            let wg = (LUNAR_DETAIL_RES + 15) / 16;
+            b.bind_pipeline_compute(bake_detail_pipe.clone())
+                .unwrap()
+                .bind_descriptor_sets(
+                    PipelineBindPoint::Compute,
+                    bake_detail_pipe.layout().clone(),
+                    0,
+                    ds,
+                )
+                .unwrap()
+                .push_constants(
+                    bake_detail_pipe.layout().clone(),
+                    0,
+                    lunar_bake_detail::BakeDetailPC {
+                        res: LUNAR_DETAIL_RES,
+                    },
+                )
+                .unwrap();
+            unsafe {
+                b.dispatch([wg, wg, 1]).unwrap();
+            }
+            sync::now(device.clone())
+                .then_execute(queue.clone(), b.build().unwrap())
+                .unwrap()
+                .then_signal_fence_and_flush()
+                .unwrap()
+                .wait(None)
+                .unwrap();
+        }
         let output_quads = Self::alloc_quads(&memory_allocator, max_total_quads);
+        let draw_meta = Self::alloc_device_uvec4(&memory_allocator, max_draw_meta);
 
         // Initialize counters[0] = max_pool_slots so Frame 0 clears the entire fresh pool once!
-        let mut init_counters = [0u32; 32];
+        // 512 u32s accommodates 16 LOD clipmap bounds + free-slot ring + 64 disjoint dirty boxes ([256..447]).
+        let mut init_counters = [0u32; 512];
         init_counters[0] = max_pool_slots as u32;
         let counters = Buffer::from_iter(
             memory_allocator.clone(),
@@ -363,7 +661,7 @@ impl SparseVoxelPipeline {
                     | MemoryTypeFilter::HOST_RANDOM_ACCESS,
                 ..Default::default()
             },
-            [0u32; 32],
+            [0u32; 512],
         )
         .expect("Failed to allocate sparse counters_readback");
 
@@ -389,6 +687,7 @@ impl SparseVoxelPipeline {
             command_buffer_allocator,
             descriptor_set_allocator,
             clear_pipeline,
+            maintain_pipeline,
             deform_pipeline,
             voxelize_pipeline,
             resolve_pipeline,
@@ -403,10 +702,15 @@ impl SparseVoxelPipeline {
             max_pool_slots,
             max_solid_slots,
             max_total_quads,
+            max_draw_meta,
             page_table,
+            clipmap_header_staging,
             pool_chunks,
             pool_coords,
             chunk_positions,
+            slot_vox_count,
+            free_slots,
+            delta_params_buf,
             xz_seen,
             active_xz_list,
             solid_list,
@@ -415,15 +719,19 @@ impl SparseVoxelPipeline {
             lunar_params_buf,
             lunar_cube_a,
             lunar_cube_b,
+            lunar_detail_view,
             lunar_sampler_linear,
             lunar_sampler_nearest,
+            lunar_sampler_repeat,
             baked_lunar_key: None,
             counters,
             counters_readback,
             indirect_buf,
             output_quads,
+            draw_meta,
             buf_generation: 1,
             cached_clear_ds: None,
+            cached_maintain_ds: None,
             cached_deform_ds: None,
             cached_resolve_ds: None,
             cached_bake_live_ds_a: None,
@@ -432,6 +740,7 @@ impl SparseVoxelPipeline {
             cached_lunar_fill_ds: None,
             cached_greedy_ds: None,
             cached_vox_ds: None,
+            clipmap_cache: ClipmapCacheState::default(),
         }
     }
 
@@ -552,21 +861,40 @@ impl SparseVoxelPipeline {
     }
 
     /// Ensure virtual page table, XZ tables & deformed vertex buffer fit `dims` & `vert_count`.
-    fn ensure_virtual_capacity(&mut self, dims: &WorldDimensions, vert_count: usize) {
-        let need_v = dims.total_chunks().min(MAX_SPARSE_VIRTUAL_CHUNKS);
-        let need_xz = dims.size_x * dims.size_z;
+    fn ensure_virtual_capacity(
+        &mut self,
+        dims: &WorldDimensions,
+        vert_count: usize,
+        lod: Option<ClipmapLodConfig>,
+    ) {
+        let (need_v, need_xz) = if lod.is_some() {
+            (CLIPMAP_PAGE_TABLE_U32S, CLIPMAP_XZ_SLOTS)
+        } else {
+            (
+                dims.total_chunks().min(MAX_SPARSE_VIRTUAL_CHUNKS),
+                dims.size_x * dims.size_z,
+            )
+        };
         let mut changed = false;
 
         if need_v > self.virtual_chunks_cap {
-            let new_cap = ((need_v as f64 * 1.25) as usize)
-                .min(MAX_SPARSE_VIRTUAL_CHUNKS)
-                .next_multiple_of(4);
+            let new_cap = if lod.is_some() {
+                need_v.next_multiple_of(4)
+            } else {
+                ((need_v as f64 * 1.25) as usize)
+                    .min(MAX_SPARSE_VIRTUAL_CHUNKS)
+                    .next_multiple_of(4)
+            };
             self.page_table = Self::alloc_device_u32(&self.memory_allocator, new_cap);
             self.virtual_chunks_cap = new_cap;
             changed = true;
         }
         if need_xz > self.xz_cap {
-            let new_xz = (need_xz as f64 * 1.25) as usize;
+            let new_xz = if lod.is_some() {
+                need_xz
+            } else {
+                (need_xz as f64 * 1.25) as usize
+            };
             self.xz_seen = Self::alloc_device_u32(&self.memory_allocator, new_xz * 2);
             self.active_xz_list = Self::alloc_device_u32(&self.memory_allocator, new_xz);
             self.xz_cap = new_xz;
@@ -596,6 +924,8 @@ impl SparseVoxelPipeline {
             &self.memory_allocator,
             new_slots + MAX_SOLID_POS_SLOTS,
         );
+        self.slot_vox_count = Self::alloc_device_u32(&self.memory_allocator, new_slots);
+        self.free_slots = Self::alloc_device_u32(&self.memory_allocator, new_slots);
         self.max_pool_slots = new_slots;
         self.invalidate_ds();
         // Force Frame 0 clear of entire fresh pool_chunks!
@@ -627,9 +957,22 @@ impl SparseVoxelPipeline {
         self.invalidate_ds();
     }
 
+    fn grow_draw_meta(&mut self, min_needed: usize) {
+        let new_cap = (self.max_draw_meta * 2)
+            .max(min_needed.next_power_of_two())
+            .min(MAX_SPARSE_DRAW_META);
+        if new_cap <= self.max_draw_meta {
+            return;
+        }
+        self.draw_meta = Self::alloc_device_uvec4(&self.memory_allocator, new_cap);
+        self.max_draw_meta = new_cap;
+        self.invalidate_ds();
+    }
+
     fn invalidate_ds(&mut self) {
         self.buf_generation += 1;
         self.cached_clear_ds = None;
+        self.cached_maintain_ds = None;
         self.cached_deform_ds = None;
         self.cached_resolve_ds = None;
         self.cached_bake_live_ds_a = None;
@@ -638,12 +981,18 @@ impl SparseVoxelPipeline {
         self.cached_lunar_fill_ds = None;
         self.cached_greedy_ds = None;
         self.cached_vox_ds = None;
+        self.clipmap_cache.valid = false;
+    }
+
+    pub fn invalidate_clipmap_cache(&mut self) {
+        self.clipmap_cache.valid = false;
     }
 
     pub fn total_vram_bytes(&self) -> usize {
         self.virtual_chunks_cap * 4
             + self.max_pool_slots * 4096
             + self.max_pool_slots * 16
+            + self.max_pool_slots * 8
             + (self.max_pool_slots + MAX_SOLID_POS_SLOTS) * 16
             + self.xz_cap * 12
             + self.max_solid_slots * 16
@@ -651,7 +1000,9 @@ impl SparseVoxelPipeline {
             + MAX_LUNAR_SHELL_SLOTS * 16
             + self.lunar_cube_a.vram_bytes
             + self.lunar_cube_b.vram_bytes
+            + (LUNAR_DETAIL_RES as usize) * (LUNAR_DETAIL_RES as usize) * 2
             + self.max_total_quads * 8
+            + self.max_draw_meta * 16
     }
 
     pub fn max_total_quads(&self) -> usize {
@@ -662,8 +1013,7 @@ impl SparseVoxelPipeline {
         self.max_pool_slots
     }
 
-    /// Execute full GPU sparse voxelization + sparse bit-parallel greedy meshing for `vox`.
-    /// Automatically grows sparse pool / solid list / output quads on overflow and retries cleanly!
+    /// Execute full GPU sparse voxelization + sparse bit-parallel greedy meshing for `vox` (uniform LOD 0).
     pub fn voxelize_and_mesh(
         &mut self,
         vox: &MeshVoxelizerAnimation,
@@ -672,14 +1022,29 @@ impl SparseVoxelPipeline {
         solid_mode: bool,
         deform_enabled: bool,
     ) -> SparseFrameResult {
-        self.ensure_virtual_capacity(dims, vox.vert_count() as usize);
+        self.voxelize_and_mesh_lod(vox, dims, time, solid_mode, deform_enabled, None)
+    }
+
+    /// Execute GPU sparse voxelization + greedy meshing with optional 6-level GPU Clipmap Multi-LOD!
+    /// Automatically grows sparse pool / solid list / output quads on overflow and retries cleanly.
+    pub fn voxelize_and_mesh_lod(
+        &mut self,
+        vox: &MeshVoxelizerAnimation,
+        dims: &WorldDimensions,
+        time: f32,
+        solid_mode: bool,
+        deform_enabled: bool,
+        lod: Option<ClipmapLodConfig>,
+    ) -> SparseFrameResult {
+        self.ensure_virtual_capacity(dims, vox.vert_count() as usize, lod);
 
         for attempt in 0..10 {
-            let (vox_time, mesh_time, c) =
-                self.run_once(vox, dims, time, solid_mode, deform_enabled);
+            let (vox_time, mesh_time, c, floating_origin_d, base_lod) =
+                self.run_once(vox, dims, time, solid_mode, deform_enabled, lod);
 
             let alloc_count = c[0] as usize;
             let solid_count = c[2] as usize;
+            let draw_meta_count = c[3] as usize;
             let bucket_cap = self.max_total_quads / 6;
             let face_counts = [
                 c[10] as usize,
@@ -698,11 +1063,15 @@ impl SparseVoxelPipeline {
                 (pool_overflow || alloc_count >= self.max_pool_slots)
                     && self.max_pool_slots < MAX_SPARSE_POOL_SLOTS;
             let need_solid_grow =
-                solid_count > self.max_solid_slots && self.max_solid_slots < MAX_SPARSE_SOLID_SLOTS;
+                (solid_count > self.max_solid_slots
+                    || (lod.is_some() && solid_count > (self.max_solid_slots * 7) / 8))
+                    && self.max_solid_slots < MAX_SPARSE_SOLID_SLOTS;
             let need_quad_grow =
                 max_face_quads > bucket_cap && self.max_total_quads < MAX_SPARSE_QUADS;
+            let need_draw_meta_grow =
+                draw_meta_count > self.max_draw_meta && self.max_draw_meta < MAX_SPARSE_DRAW_META;
 
-            if (need_pool_grow || need_solid_grow || need_quad_grow) && attempt < 9 {
+            if (need_pool_grow || need_solid_grow || need_quad_grow || need_draw_meta_grow) && attempt < 9 {
                 if need_pool_grow {
                     self.grow_pool(alloc_count + 1024);
                 }
@@ -711,6 +1080,9 @@ impl SparseVoxelPipeline {
                 }
                 if need_quad_grow {
                     self.grow_quads(max_face_quads * 6 + 2_000_000);
+                }
+                if need_draw_meta_grow {
+                    self.grow_draw_meta(draw_meta_count + 4096);
                 }
                 continue;
             }
@@ -728,6 +1100,15 @@ impl SparseVoxelPipeline {
                 total_quads: clamped_quads,
                 chunk_count: active_chunks,
             };
+            let mdi = if draw_meta_count > 0 && draw_meta_count <= self.max_draw_meta {
+                Some(SparseMdiData {
+                    draw_meta: self.draw_meta.clone(),
+                    draw_meta_count: draw_meta_count as u32,
+                    max_draw_meta: self.max_draw_meta as u32,
+                })
+            } else {
+                None
+            };
             return SparseFrameResult {
                 buffers,
                 vox_time,
@@ -737,6 +1118,9 @@ impl SparseVoxelPipeline {
                 alloc_pool_slots: alloc_count.min(self.max_pool_slots) as u32,
                 solid_interior_chunks: solid_count.min(self.max_solid_slots) as u32,
                 vram_bytes: self.total_vram_bytes(),
+                floating_origin_d,
+                base_lod,
+                mdi,
             };
         }
         unreachable!()
@@ -749,7 +1133,8 @@ impl SparseVoxelPipeline {
         time: f32,
         solid_mode: bool,
         deform_enabled: bool,
-    ) -> (Duration, Duration, [u32; 16]) {
+        lod: Option<ClipmapLodConfig>,
+    ) -> (Duration, Duration, [u32; 16], glam::DVec3, u32) {
         let bgen = self.buf_generation;
         let vbuf_ptr = Arc::as_ptr(vox.vertex_buffer().buffer()) as usize;
         let mesh_gen = vox.mesh_generation();
@@ -862,6 +1247,8 @@ impl SparseVoxelPipeline {
                         WriteDescriptorSet::buffer(4, self.chunk_positions.clone()),
                         WriteDescriptorSet::buffer(5, self.output_quads.clone()),
                         WriteDescriptorSet::buffer(6, self.counters.clone()),
+                        WriteDescriptorSet::buffer(7, self.lunar_params_buf.clone()),
+                        WriteDescriptorSet::buffer(8, self.draw_meta.clone()),
                     ],
                     [],
                 )
@@ -943,6 +1330,13 @@ impl SparseVoxelPipeline {
                             self.lunar_cube_a.base_voro_cube.clone(),
                             self.lunar_sampler_nearest.clone(),
                         ),
+                        WriteDescriptorSet::buffer(14, vox.bombard_buffer().clone()),
+                        WriteDescriptorSet::image_view_sampler(
+                            15,
+                            self.lunar_detail_view.clone(),
+                            self.lunar_sampler_repeat.clone(),
+                        ),
+                        WriteDescriptorSet::buffer(16, self.delta_params_buf.clone()),
                     ],
                     [],
                 )
@@ -988,6 +1382,14 @@ impl SparseVoxelPipeline {
                             self.lunar_cube_a.base_voro_cube.clone(),
                             self.lunar_sampler_nearest.clone(),
                         ),
+                        WriteDescriptorSet::buffer(14, vox.bombard_buffer().clone()),
+                        WriteDescriptorSet::image_view_sampler(
+                            15,
+                            self.lunar_detail_view.clone(),
+                            self.lunar_sampler_repeat.clone(),
+                        ),
+                        WriteDescriptorSet::buffer(16, self.slot_vox_count.clone()),
+                        WriteDescriptorSet::buffer(17, self.free_slots.clone()),
                     ],
                     [],
                 )
@@ -997,19 +1399,226 @@ impl SparseVoxelPipeline {
             }
         };
 
-        let total_v = dims.total_chunks() as u32;
-        let total_xz = (dims.size_x * dims.size_z) as u32;
-        let solid_u = if solid_mode { 1u32 } else { 0u32 };
+        let maintain_ds = match &self.cached_maintain_ds {
+            Some((g, ds)) if *g == bgen => ds.clone(),
+            _ => {
+                let ds = DescriptorSet::new(
+                    self.descriptor_set_allocator.clone(),
+                    self.maintain_pipeline.layout().set_layouts()[0].clone(),
+                    [
+                        WriteDescriptorSet::buffer(0, self.page_table.clone()),
+                        WriteDescriptorSet::buffer(1, self.pool_coords.clone()),
+                        WriteDescriptorSet::buffer(2, self.chunk_positions.clone()),
+                        WriteDescriptorSet::buffer(3, self.solid_list.clone()),
+                        WriteDescriptorSet::buffer(4, self.slot_vox_count.clone()),
+                        WriteDescriptorSet::buffer(5, self.free_slots.clone()),
+                        WriteDescriptorSet::buffer(6, self.counters.clone()),
+                        WriteDescriptorSet::buffer(7, self.indirect_buf.clone()),
+                        WriteDescriptorSet::buffer(8, self.delta_params_buf.clone()),
+                    ],
+                    [],
+                )
+                .unwrap();
+                self.cached_maintain_ds = Some((bgen, ds.clone()));
+                ds
+            }
+        };
+
+        let lod_u = if lod.is_some() { 1u32 } else { 0u32 };
         let model_mat = vox.compute_model_matrix_glam(dims, time);
-        let model_to_voxel = model_mat.to_cols_array_2d();
-        let inv_model_to_voxel = model_mat.inverse().to_cols_array_2d();
+        let default_center_d = model_mat.w_axis.truncate().as_dvec3();
+        let default_scale_d = (model_mat.x_axis.truncate().length() as f64).max(1.0);
+
+        let mut cur_min_cs = [glam::I64Vec3::ZERO; CLIPMAP_NUM_LODS];
+        let mut cur_hole_mins = [glam::I64Vec3::ZERO; CLIPMAP_NUM_LODS];
+        let (lod_clip_half, lod_base, floating_origin_d, cam_rel, model_center_d, scale_vox_d) = match lod {
+            Some(cfg) => {
+                let ch = cfg.clip_half.clamp(16, 64) & !1u32;
+                let mc_d = cfg.model_center_d.unwrap_or(default_center_d);
+                let sc_d = cfg.scale_vox_d.unwrap_or(default_scale_d).max(1.0);
+                let base = if cfg.base_lod > 0 {
+                    cfg.base_lod.min(40)
+                } else {
+                    // Auto-shift 16-level clipmap window upward when flying far from the planet (up to LOD 40..55 = 3,900 light-years!).
+                    // When close to the surface (cam_dist <= sc_d * 1.15), NEVER sacrifice 1-meter LOD 0 voxels at the
+                    // camera's feet to reach the occluded far side of a giant planet/star!
+                    let cam_dist = (cfg.cam_vox_d - mc_d).length();
+                    let outer_reach_b0 = ((ch * 32) as f64) * 32_768.0; // 2^15
+                    let min_base_for_reach = if cam_dist > sc_d * 1.15 {
+                        let dist_far = cam_dist + sc_d * 1.15;
+                        let reach_ratio = (dist_far * 1.25) / outer_reach_b0.max(1.0);
+                        if reach_ratio > 1.0 {
+                            (reach_ratio.log2().ceil() as u32).min(40)
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    let opt_base = if vox.bombard_active_bodies() == 0 {
+                        let dist_outer = (cam_dist - sc_d * 1.08).max(0.0);
+                        let ratio = (dist_outer * 0.45) / ((ch * 32) as f64).max(1.0);
+                        if ratio > 1.0 {
+                            (ratio.log2().floor() as u32).min(40)
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    min_base_for_reach.max(opt_base)
+                };
+                // Floating Origin snapped to exact multiple of finest active chunk width `32 * 2^base`
+                // so EVERY GPU coordinate around the camera stays tiny ([-2048..+2048]) up to 1 light-year!
+                let snap = 32.0 * (1u64 << base) as f64;
+                let orig_d = (cfg.cam_vox_d / snap).floor() * snap;
+                let cam_r = (cfg.cam_vox_d - orig_d).as_vec3();
+
+                // Populate 304-u32 (1.22 KB) f64/i64-exact Floating-Origin Toroidal Clipmap Header
+                let clip_dim = ch * 2;
+                let half_i = ch as i64;
+                let pack_f64 = |buf: &mut [u32], idx: usize, v: f64| {
+                    let bits = v.to_bits();
+                    buf[idx] = bits as u32;
+                    buf[idx + 1] = (bits >> 32) as u32;
+                };
+                let pack_v4 = |buf: &mut [u32], idx: usize, v: [f32; 4]| {
+                    buf[idx] = v[0].to_bits();
+                    buf[idx + 1] = v[1].to_bits();
+                    buf[idx + 2] = v[2].to_bits();
+                    buf[idx + 3] = v[3].to_bits();
+                };
+                {
+                    let mut hdr = self
+                        .clipmap_header_staging
+                        .write()
+                        .expect("clipmap_header_staging write");
+                    hdr.fill(0);
+                    hdr[0] = CLIPMAP_NUM_LODS as u32;
+                    hdr[1] = clip_dim;
+                    hdr[2] = self.max_pool_slots as u32;
+                    hdr[3] = base;
+
+                    for l in 0..CLIPMAP_NUM_LODS {
+                        let eff_lod = base + l as u32;
+                        let chunk_w_d = 32.0 * (1u64 << eff_lod) as f64;
+                        let parent_w_d = 2.0 * chunk_w_d;
+                        let center_c = glam::I64Vec3::new(
+                            (cfg.cam_vox_d.x / parent_w_d).floor() as i64 * 2,
+                            (cfg.cam_vox_d.y / parent_w_d).floor() as i64 * 2,
+                            (cfg.cam_vox_d.z / parent_w_d).floor() as i64 * 2,
+                        );
+                        let min_c = center_c - glam::I64Vec3::splat(half_i);
+                        cur_min_cs[l] = min_c;
+
+                        let lod_orig_world_d = min_c.as_dvec3() * chunk_w_d;
+                        let lod_orig_rel = (lod_orig_world_d - orig_d).as_vec3();
+                        let hb = 4 + l * 4;
+                        hdr[hb] = lod_orig_rel.x.to_bits();
+                        hdr[hb + 1] = lod_orig_rel.y.to_bits();
+                        hdr[hb + 2] = lod_orig_rel.z.to_bits();
+                        hdr[hb + 3] = (CLIPMAP_HEADER_U32S + l * 2_097_152) as u32;
+
+                        let hole_min = if l > 0 {
+                            (cur_min_cs[l - 1] >> 1) - min_c
+                        } else {
+                            glam::I64Vec3::ZERO
+                        };
+                        cur_hole_mins[l] = hole_min;
+                        let packed_min_mod = ((min_c.x & 127) as u32)
+                            | (((min_c.y & 127) as u32) << 7)
+                            | (((min_c.z & 127) as u32) << 14);
+                        let hh = 68 + l * 4;
+                        hdr[hh] = (hole_min.x as i32) as u32;
+                        hdr[hh + 1] = (hole_min.y as i32) as u32;
+                        hdr[hh + 2] = (hole_min.z as i32) as u32;
+                        hdr[hh + 3] = packed_min_mod;
+
+                        let lod_to_model_d = lod_orig_world_d - mc_d;
+                        let hd = 132 + l * 8;
+                        pack_f64(&mut hdr, hd, lod_to_model_d.x);
+                        pack_f64(&mut hdr, hd + 2, lod_to_model_d.y);
+                        pack_f64(&mut hdr, hd + 4, lod_to_model_d.z);
+                        pack_f64(&mut hdr, hd + 6, sc_d);
+                    }
+
+                    let model_to_orig_d = mc_d - orig_d;
+                    pack_f64(&mut hdr, 260, model_to_orig_d.x);
+                    pack_f64(&mut hdr, 262, model_to_orig_d.y);
+                    pack_f64(&mut hdr, 264, model_to_orig_d.z);
+
+                    let cam_to_model_d = cfg.cam_vox_d - mc_d;
+                    pack_f64(&mut hdr, 266, cam_to_model_d.x);
+                    pack_f64(&mut hdr, 268, cam_to_model_d.y);
+                    pack_f64(&mut hdr, 270, cam_to_model_d.z);
+
+                    if let Some((fl, fr, fb, ft, fn_)) = cfg.frustum {
+                        pack_v4(&mut hdr, 272, [cam_r.x, cam_r.y, cam_r.z, 1.0]);
+                        pack_v4(&mut hdr, 276, fl);
+                        pack_v4(&mut hdr, 280, fr);
+                        pack_v4(&mut hdr, 284, fb);
+                        pack_v4(&mut hdr, 288, ft);
+                        pack_v4(&mut hdr, 292, fn_);
+                    } else {
+                        pack_v4(&mut hdr, 272, [0.0, 0.0, 0.0, 0.0]);
+                    }
+                }
+
+                (ch, base, orig_d, cam_r, mc_d, sc_d)
+            }
+            None => (
+                0u32,
+                0u32,
+                glam::DVec3::ZERO,
+                glam::Vec3::ZERO,
+                default_center_d,
+                default_scale_d,
+            ),
+        };
+        let packed_lod_clip = if lod_clip_half > 0 {
+            (lod_base << 16) | lod_clip_half
+        } else {
+            0u32
+        };
+        let total_v = if lod.is_some() {
+            CLIPMAP_PAGE_TABLE_U32S as u32
+        } else {
+            dims.total_chunks() as u32
+        };
+        let total_xz = if lod.is_some() {
+            CLIPMAP_XZ_SLOTS as u32
+        } else {
+            (dims.size_x * dims.size_z) as u32
+        };
+        let solid_u = if solid_mode { 1u32 } else { 0u32 };
+        // In Clipmap LOD mode, shift model_mat translation to Floating Origin (`model_center_d - floating_origin_d`)
+        let eff_model_mat = if lod.is_some() {
+            let mut m = model_mat;
+            let rel_c = (model_center_d - floating_origin_d).as_vec3();
+            let cur_s = m.x_axis.truncate().length().max(1e-6);
+            let s_ratio = (scale_vox_d as f32) / cur_s;
+            m.x_axis *= s_ratio;
+            m.y_axis *= s_ratio;
+            m.z_axis *= s_ratio;
+            m.w_axis = glam::Vec4::new(rel_c.x, rel_c.y, rel_c.z, 1.0);
+            m
+        } else {
+            model_mat
+        };
+        let model_to_voxel = eff_model_mat.to_cols_array_2d();
+        let inv_model_to_voxel = eff_model_mat.inverse().to_cols_array_2d();
         let deform_mode = vox.preset().deform_mode();
         let (crater_count_a, crater_count_b) = vox.lunar_crater_counts();
-        let analytic_lunar = matches!(deform_mode, 4 | 5 | 6) && crater_count_a > 0;
+        let analytic_lunar = matches!(deform_mode, 4 | 5 | 6 | 7) && crater_count_a > 0;
         let skip_tris = if analytic_lunar { vox.analytic_skip_tris() } else { 0 };
         let poly_tris = vox.tri_count().saturating_sub(skip_tris);
 
-        if analytic_lunar {
+        if analytic_lunar || lod.is_some() {
+            let (cam_pos_frustum, frustum_left, frustum_right, frustum_bottom, frustum_top, frustum_near) =
+                match lod.and_then(|cfg| cfg.frustum) {
+                    Some((l, r, b, t, n)) => ([cam_rel.x, cam_rel.y, cam_rel.z, 1.0], l, r, b, t, n),
+                    None => ([cam_rel.x, cam_rel.y, cam_rel.z, 0.0], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]),
+                };
             let mut lp = self.lunar_params_buf.write().expect("lunar_params write");
             *lp = sparse_lunar_cull::LunarParams {
                 model_to_voxel,
@@ -1026,6 +1635,12 @@ impl SparseVoxelPipeline {
                 max_solid_slots: self.max_solid_slots as u32,
                 max_shell_slots: MAX_LUNAR_SHELL_SLOTS as u32,
                 solid_mode: solid_u,
+                cam_pos_frustum,
+                frustum_left,
+                frustum_right,
+                frustum_bottom,
+                frustum_top,
+                frustum_near,
             };
         }
 
@@ -1053,7 +1668,7 @@ impl SparseVoxelPipeline {
                 [],
             )
             .unwrap();
-            let (base_r_a, rscale_a, cmin_a, cmax_a, seed_a) = if deform_mode == 4 {
+            let (base_r_a, rscale_a, cmin_a, cmax_a, seed_a) = if deform_mode == 4 || deform_mode == 7 {
                 (0.88f32, 1.15f32, -0.085f32, 0.072f32, 0x4C55_4E41u32)
             } else {
                 (0.34f32, 0.92f32, -0.068f32, 0.056f32, 0x4D4F_4F4Eu32)
@@ -1088,7 +1703,7 @@ impl SparseVoxelPipeline {
                 b.dispatch([wg_a, wg_a, 6]).unwrap();
             }
 
-            if deform_mode != 4 && crater_count_b > 0 {
+            if deform_mode != 4 && deform_mode != 7 && crater_count_b > 0 {
                 let ds_b = DescriptorSet::new(
                     self.descriptor_set_allocator.clone(),
                     self.lunar_bake_base_pipeline.layout().set_layouts()[0].clone(),
@@ -1149,13 +1764,396 @@ impl SparseVoxelPipeline {
             max_pool_slots: max_pool,
             max_solid_slots: max_solid,
             solid_mode: solid_u,
+            lod_clip_half: packed_lod_clip,
+            cam_x: cam_rel.x,
+            cam_y: cam_rel.y,
+            cam_z: cam_rel.z,
         };
 
         // =====================================================================
-        // SUBMIT 1: Sparse Clear -> 1-XOR Voxelize -> Bit-Parallel Prefix Resolve
+        // PERSISTENT 360-DEG TOROIDAL CLIPMAP CACHE DECISION (Item 1)
+        // =====================================================================
+        // Eligible when Clipmap LOD + single-body analytic planet (`CrateredMoon` or `LunarBombardment`)
+        // with zero active flying meteorites (deform_mode == 7 && bodies == 0, or deform_mode == 4) and
+        // stationary planet orientation. Any spin / new crater / scale / base_lod change falls back cleanly!
+        let can_persist = lod.is_some()
+            && analytic_lunar
+            && poly_tris == 0
+            && ((deform_mode == 7 && vox.bombard_active_bodies() == 0) || deform_mode == 4);
+
+        let cur_preset_key = (cbuf_ptr, mesh_gen, deform_mode, solid_mode, deform_enabled);
+        let cur_rot_bits: [u32; 9] = {
+            let s = model_mat.x_axis.truncate().length().max(1e-6);
+            let c0 = model_mat.x_axis.truncate() / s;
+            let c1 = model_mat.y_axis.truncate() / s;
+            let c2 = model_mat.z_axis.truncate() / s;
+            [
+                c0.x.to_bits(), c0.y.to_bits(), c0.z.to_bits(),
+                c1.x.to_bits(), c1.y.to_bits(), c1.z.to_bits(),
+                c2.x.to_bits(), c2.y.to_bits(), c2.z.to_bits(),
+            ]
+        };
+        let cur_crater_sig = if deform_mode == 7 { vox.bombard_crater_sig() } else { 0 };
+        let cur_cam_d = lod.map(|c| c.cam_vox_d).unwrap_or(glam::DVec3::ZERO);
+        let cur_cam_dir = (cur_cam_d - model_center_d).normalize_or_zero();
+        let cur_frustum = lod.and_then(|c| c.frustum);
+
+        let cache_key_matches = can_persist
+            && self.clipmap_cache.valid
+            && !need_bake_base
+            && self.clipmap_cache.preset_key == cur_preset_key
+            && self.clipmap_cache.rot_bits == cur_rot_bits
+            && self.clipmap_cache.model_center_d == model_center_d
+            && self.clipmap_cache.scale_vox_d == scale_vox_d
+            && self.clipmap_cache.clip_half == lod_clip_half
+            && self.clipmap_cache.base_lod == lod_base
+            && self.clipmap_cache.crater_sig == cur_crater_sig
+            && cur_cam_dir.dot(self.clipmap_cache.build_cam_dir) > 0.9992; // <= ~0.04 rad from horizon build
+
+        let frustum_same = match (self.clipmap_cache.last_frustum, cur_frustum) {
+            (Some((a0, a1, a2, a3, a4)), Some((b0, b1, b2, b3, b4))) => {
+                let eq4 = |x: [f32; 4], y: [f32; 4]| {
+                    (x[0] - y[0]).abs() < 1e-4
+                        && (x[1] - y[1]).abs() < 1e-4
+                        && (x[2] - y[2]).abs() < 1e-4
+                        && (x[3] - y[3]).abs() < 1e-4
+                };
+                eq4(a0, b0) && eq4(a1, b1) && eq4(a2, b2) && eq4(a3, b3) && eq4(a4, b4)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+
+        let same_windows = cache_key_matches
+            && self.clipmap_cache.min_cs == cur_min_cs
+            && self.clipmap_cache.hole_mins == cur_hole_mins;
+        let same_origin = cache_key_matches
+            && self.clipmap_cache.floating_origin_d == floating_origin_d;
+
+        // PATH A: ZERO-WORK CACHE HIT (camera still / small move inside chunk with unchanged frustum!)
+        let max_zero_work_move = 16.0 * (1u64 << lod_base) as f64;
+        if same_windows
+            && same_origin
+            && frustum_same
+            && (cur_cam_d - self.clipmap_cache.last_mesh_cam_d).length() <= max_zero_work_move
+        {
+            return (
+                Duration::ZERO,
+                Duration::ZERO,
+                self.clipmap_cache.last_out_c,
+                floating_origin_d,
+                lod_base,
+            );
+        }
+
+        // PATH B: ROTATE-ONLY RE-MESH (0.00ms Vox! Only update frustum header + re-mesh visible chunks!)
+        if same_windows && same_origin {
+            let mesh_start = Instant::now();
+            {
+                let mut b = AutoCommandBufferBuilder::primary(
+                    self.command_buffer_allocator.clone(),
+                    self.queue.queue_family_index(),
+                    CommandBufferUsage::OneTimeSubmit,
+                )
+                .unwrap();
+
+                b.copy_buffer(CopyBufferInfo::buffers(
+                    self.clipmap_header_staging.clone(),
+                    self.page_table.clone().slice(0..CLIPMAP_HEADER_U32S as u64),
+                ))
+                .unwrap();
+
+                b.bind_pipeline_compute(self.clear_pipeline.clone())
+                    .unwrap()
+                    .bind_descriptor_sets(
+                        PipelineBindPoint::Compute,
+                        self.clear_pipeline.layout().clone(),
+                        0,
+                        clear_ds,
+                    )
+                    .unwrap()
+                    .push_constants(self.clear_pipeline.layout().clone(), 0, clear_pc(5))
+                    .unwrap();
+                unsafe {
+                    b.dispatch([1, 1, 1]).unwrap();
+                }
+
+                b.bind_pipeline_compute(self.greedy_pipeline.clone())
+                    .unwrap()
+                    .bind_descriptor_sets(
+                        PipelineBindPoint::Compute,
+                        self.greedy_pipeline.layout().clone(),
+                        0,
+                        greedy_ds,
+                    )
+                    .unwrap()
+                    .push_constants(
+                        self.greedy_pipeline.layout().clone(),
+                        0,
+                        sparse_greedy::PushConstants {
+                            size_x: dims.size_x as u32,
+                            size_y: dims.size_y as u32,
+                            size_z: dims.size_z as u32,
+                            max_total_quads: (self.max_total_quads / 6) as u32,
+                            max_pool_slots: self.max_pool_slots as u32,
+                            max_solid_pos: MAX_SOLID_POS_SLOTS as u32,
+                            solid_pass: 0,
+                            lod_mode: lod_u,
+                            max_draw_meta: self.max_draw_meta as u32,
+                        },
+                    )
+                    .unwrap();
+                unsafe {
+                    b.dispatch_indirect(self.indirect_buf.clone().slice(2..3))
+                        .unwrap();
+                }
+
+                b.push_constants(
+                    self.greedy_pipeline.layout().clone(),
+                    0,
+                    sparse_greedy::PushConstants {
+                        size_x: dims.size_x as u32,
+                        size_y: dims.size_y as u32,
+                        size_z: dims.size_z as u32,
+                        max_total_quads: (self.max_total_quads / 6) as u32,
+                        max_pool_slots: self.max_pool_slots as u32,
+                        max_solid_pos: MAX_SOLID_POS_SLOTS as u32,
+                        solid_pass: 1,
+                        lod_mode: lod_u,
+                        max_draw_meta: self.max_draw_meta as u32,
+                    },
+                )
+                .unwrap();
+                unsafe {
+                    b.dispatch_indirect(self.indirect_buf.clone().slice(3..4))
+                        .unwrap();
+                }
+
+                b.copy_buffer(CopyBufferInfo::buffers(
+                    self.counters.clone(),
+                    self.counters_readback.clone(),
+                ))
+                .unwrap();
+
+                let cb = b.build().unwrap();
+                sync::now(self.device.clone())
+                    .then_execute(self.queue.clone(), cb)
+                    .unwrap()
+                    .then_signal_fence_and_flush()
+                    .unwrap()
+                    .wait(None)
+                    .unwrap();
+            }
+            let mesh_time = mesh_start.elapsed();
+            let mut out_c = [0u32; 16];
+            {
+                let guard = self.counters_readback.read().unwrap();
+                out_c.copy_from_slice(&guard[..16]);
+            }
+            self.clipmap_cache.last_frustum = cur_frustum;
+            self.clipmap_cache.last_mesh_cam_d = cur_cam_d;
+            self.clipmap_cache.last_out_c = out_c;
+            return (Duration::ZERO, mesh_time, out_c, floating_origin_d, lod_base);
+        }
+
+        // Check if PATH C (Toroidal Dirty-Ring Delta Update) is possible!
+        let solid_has_headroom =
+            (self.clipmap_cache.last_out_c[2] as usize) < (self.max_solid_slots * 7) / 8;
+        let delta_plan = if cache_key_matches && solid_has_headroom {
+            Self::build_disjoint_dirty_boxes(
+                (lod_clip_half * 2) as i64,
+                &self.clipmap_cache.min_cs,
+                &cur_min_cs,
+                &self.clipmap_cache.hole_mins,
+                &cur_hole_mins,
+            )
+        } else {
+            None
+        };
+
+        // =====================================================================
+        // SUBMIT 1: Either PATH C (Toroidal Delta Update) or PATH D (Full Rebuild)
         // =====================================================================
         let vox_start = Instant::now();
-        {
+        let used_delta = if let Some((dirty_boxes, box_count, lod_clear_mask)) = delta_plan {
+            // Upload delta UBO
+            {
+                let mut old_min_mod = [[0i32; 4]; 16];
+                let mut delta_c = [[0i32; 4]; 16];
+                for l in 0..CLIPMAP_NUM_LODS {
+                    let om = self.clipmap_cache.min_cs[l];
+                    let dc = cur_min_cs[l] - om;
+                    old_min_mod[l] = [(om.x & 127) as i32, (om.y & 127) as i32, (om.z & 127) as i32, 0];
+                    delta_c[l] = [
+                        dc.x.clamp(-100_000, 100_000) as i32,
+                        dc.y.clamp(-100_000, 100_000) as i32,
+                        dc.z.clamp(-100_000, 100_000) as i32,
+                        0,
+                    ];
+                }
+                let mut dg = self.delta_params_buf.write().expect("delta_params_buf write");
+                *dg = sparse_clipmap_maintain::DeltaData {
+                    old_min_mod,
+                    delta_c,
+                    dirty_boxes,
+                    header: [2, box_count, 0, 0],
+                };
+            }
+
+            let maint_pc = |stage: u32| sparse_clipmap_maintain::MaintainPC {
+                stage,
+                max_pool_slots: max_pool,
+                max_solid_slots: max_solid,
+                lod_clear_mask,
+            };
+
+            let mut b = AutoCommandBufferBuilder::primary(
+                self.command_buffer_allocator.clone(),
+                self.queue.queue_family_index(),
+                CommandBufferUsage::OneTimeSubmit,
+            )
+            .unwrap();
+
+            // 1) Upload new Floating-Origin Toroidal Clipmap header (1.22 KB)
+            b.copy_buffer(CopyBufferInfo::buffers(
+                self.clipmap_header_staging.clone(),
+                self.page_table.clone().slice(0..CLIPMAP_HEADER_U32S as u64),
+            ))
+            .unwrap();
+
+            // 2) Maintain stage 4 (prep indirects) + stage 0 (evict pool + refresh chunk_positions)
+            b.bind_pipeline_compute(self.maintain_pipeline.clone())
+                .unwrap()
+                .bind_descriptor_sets(
+                    PipelineBindPoint::Compute,
+                    self.maintain_pipeline.layout().clone(),
+                    0,
+                    maintain_ds.clone(),
+                )
+                .unwrap()
+                .push_constants(self.maintain_pipeline.layout().clone(), 0, maint_pc(4))
+                .unwrap();
+            unsafe {
+                b.dispatch([1, 1, 1]).unwrap();
+            }
+
+            b.push_constants(self.maintain_pipeline.layout().clone(), 0, maint_pc(0))
+                .unwrap();
+            unsafe {
+                b.dispatch_indirect(self.indirect_buf.clone().slice(0..1))
+                    .unwrap();
+            }
+
+            // 3) If any clipmap window shifted, evict solid_list + cull/fill ONLY the disjoint dirty boxes!
+            if box_count > 0 || lod_clear_mask != 0 {
+                b.push_constants(self.maintain_pipeline.layout().clone(), 0, maint_pc(1))
+                    .unwrap();
+                unsafe {
+                    b.dispatch_indirect(self.indirect_buf.clone().slice(1..2))
+                        .unwrap();
+                }
+
+                b.push_constants(self.maintain_pipeline.layout().clone(), 0, maint_pc(2))
+                    .unwrap();
+                unsafe {
+                    b.dispatch([1, 1, 1]).unwrap();
+                }
+
+                // Delta lunar cull (stage 0 -> 1 -> 2) + fill (stage 0) for body_id = 0
+                b.bind_pipeline_compute(self.lunar_cull_pipeline.clone())
+                    .unwrap()
+                    .bind_descriptor_sets(
+                        PipelineBindPoint::Compute,
+                        self.lunar_cull_pipeline.layout().clone(),
+                        0,
+                        lunar_cull_ds,
+                    )
+                    .unwrap()
+                    .push_constants(
+                        self.lunar_cull_pipeline.layout().clone(),
+                        0,
+                        sparse_lunar_cull::StagePC { body_id: 0, stage: 0, lod_mode: lod_u },
+                    )
+                    .unwrap();
+                unsafe {
+                    b.dispatch([1, 1, 1]).unwrap();
+                }
+
+                b.push_constants(
+                    self.lunar_cull_pipeline.layout().clone(),
+                    0,
+                    sparse_lunar_cull::StagePC { body_id: 0, stage: 1, lod_mode: lod_u },
+                )
+                .unwrap();
+                unsafe {
+                    b.dispatch_indirect(self.indirect_buf.clone().slice(4..5))
+                        .unwrap();
+                }
+
+                b.push_constants(
+                    self.lunar_cull_pipeline.layout().clone(),
+                    0,
+                    sparse_lunar_cull::StagePC { body_id: 0, stage: 2, lod_mode: lod_u },
+                )
+                .unwrap();
+                unsafe {
+                    b.dispatch([1, 1, 1]).unwrap();
+                }
+
+                b.bind_pipeline_compute(self.lunar_fill_pipeline.clone())
+                    .unwrap()
+                    .bind_descriptor_sets(
+                        PipelineBindPoint::Compute,
+                        self.lunar_fill_pipeline.layout().clone(),
+                        0,
+                        lunar_fill_ds,
+                    )
+                    .unwrap()
+                    .push_constants(
+                        self.lunar_fill_pipeline.layout().clone(),
+                        0,
+                        sparse_lunar_fill::StagePC { body_id: 0, stage: 0, lod_mode: lod_u },
+                    )
+                    .unwrap();
+                unsafe {
+                    b.dispatch_indirect(self.indirect_buf.clone().slice(5..6))
+                        .unwrap();
+                }
+
+                b.bind_pipeline_compute(self.maintain_pipeline.clone())
+                    .unwrap()
+                    .bind_descriptor_sets(
+                        PipelineBindPoint::Compute,
+                        self.maintain_pipeline.layout().clone(),
+                        0,
+                        maintain_ds,
+                    )
+                    .unwrap();
+            }
+
+            // 4) Finalize free-slot ring, reset greedy counters & write greedy indirect dispatches
+            b.push_constants(self.maintain_pipeline.layout().clone(), 0, maint_pc(3))
+                .unwrap();
+            unsafe {
+                b.dispatch([1, 1, 1]).unwrap();
+            }
+
+            let cb = b.build().unwrap();
+            sync::now(self.device.clone())
+                .then_execute(self.queue.clone(), cb)
+                .unwrap()
+                .then_signal_fence_and_flush()
+                .unwrap()
+                .wait(None)
+                .unwrap();
+            true
+        } else {
+            // PATH D: FULL REBUILD (delta_mode = 1 for 360-deg persistent cache, 0 for dynamic/frustum scenes)
+            {
+                let mut dg = self.delta_params_buf.write().expect("delta_params_buf write");
+                dg.header = [if can_persist { 1 } else { 0 }, 0, 0, 0];
+            }
+
             let mut b = AutoCommandBufferBuilder::primary(
                 self.command_buffer_allocator.clone(),
                 self.queue.queue_family_index(),
@@ -1177,6 +2175,15 @@ impl SparseVoxelPipeline {
                 .unwrap();
             unsafe {
                 b.dispatch([1, 1, 1]).unwrap();
+            }
+
+            // 0a2: Upload exact f64/i64 Floating-Origin Clipmap header (1.22 KB) into page_table[0..304]
+            if lod.is_some() {
+                b.copy_buffer(CopyBufferInfo::buffers(
+                    self.clipmap_header_staging.clone(),
+                    self.page_table.clone().slice(0..CLIPMAP_HEADER_U32S as u64),
+                ))
+                .unwrap();
             }
 
             // 0b: Clear virtual page_table (4 entries/thread) + xz_seen
@@ -1213,6 +2220,12 @@ impl SparseVoxelPipeline {
                         0,
                         sparse_deform::PushConstants {
                             model_to_voxel,
+                            cam_vox_clip: [
+                                cam_rel.x,
+                                cam_rel.y,
+                                cam_rel.z,
+                                if lod_clip_half > 0 { ((lod_base << 8) | lod_clip_half) as f32 } else { 0.0 },
+                            ],
                             size_x: dims.size_x as u32,
                             size_y: dims.size_y as u32,
                             size_z: dims.size_z as u32,
@@ -1249,6 +2262,7 @@ impl SparseVoxelPipeline {
                             solid_mode: solid_u,
                             max_pool_slots: self.max_pool_slots as u32,
                             tri_offset: skip_tris,
+                            lod_mode: lod_u,
                         },
                     )
                     .unwrap();
@@ -1292,6 +2306,7 @@ impl SparseVoxelPipeline {
                             max_pool_slots: self.max_pool_slots as u32,
                             max_solid_slots: self.max_solid_slots as u32,
                             solid_mode: solid_u,
+                            lod_mode: lod_u,
                         },
                     )
                     .unwrap();
@@ -1303,54 +2318,63 @@ impl SparseVoxelPipeline {
 
             // 2a: Cubemap-Sampled Infinite-Resolution Lunar Sculptor (~1.5ms at 53x, zero hexagons!)
             if analytic_lunar {
-                // Fast 2D per-frame dynamic deformation update on cubemaps (~0.25ms!)
-                let wg_a = (self.lunar_cube_a.res + 15) / 16;
-                b.bind_pipeline_compute(self.lunar_bake_live_pipeline.clone())
-                    .unwrap()
-                    .bind_descriptor_sets(
-                        PipelineBindPoint::Compute,
-                        self.lunar_bake_live_pipeline.layout().clone(),
-                        0,
-                        bake_live_ds_a,
-                    )
-                    .unwrap()
-                    .push_constants(
-                        self.lunar_bake_live_pipeline.layout().clone(),
-                        0,
-                        lunar_bake_live::BakeLivePC {
-                            body_id: 0,
-                            res: self.lunar_cube_a.res,
-                        },
-                    )
-                    .unwrap();
-                unsafe {
-                    b.dispatch([wg_a, wg_a, 6]).unwrap();
-                }
-
-                if deform_mode != 4 {
-                    let wg_b = (self.lunar_cube_b.res + 15) / 16;
-                    b.bind_descriptor_sets(
-                        PipelineBindPoint::Compute,
-                        self.lunar_bake_live_pipeline.layout().clone(),
-                        0,
-                        bake_live_ds_b,
-                    )
-                    .unwrap()
-                    .push_constants(
-                        self.lunar_bake_live_pipeline.layout().clone(),
-                        0,
-                        lunar_bake_live::BakeLivePC {
-                            body_id: 1,
-                            res: self.lunar_cube_b.res,
-                        },
-                    )
-                    .unwrap();
+                // Mode 7 (`LunarBombardment`) keeps static base cubemap & evaluates player craters at 1m voxel precision!
+                if deform_mode != 7 {
+                    // Fast 2D per-frame dynamic deformation update on cubemaps (~0.25ms!)
+                    let wg_a = (self.lunar_cube_a.res + 15) / 16;
+                    b.bind_pipeline_compute(self.lunar_bake_live_pipeline.clone())
+                        .unwrap()
+                        .bind_descriptor_sets(
+                            PipelineBindPoint::Compute,
+                            self.lunar_bake_live_pipeline.layout().clone(),
+                            0,
+                            bake_live_ds_a,
+                        )
+                        .unwrap()
+                        .push_constants(
+                            self.lunar_bake_live_pipeline.layout().clone(),
+                            0,
+                            lunar_bake_live::BakeLivePC {
+                                body_id: 0,
+                                res: self.lunar_cube_a.res,
+                            },
+                        )
+                        .unwrap();
                     unsafe {
-                        b.dispatch([wg_b, wg_b, 6]).unwrap();
+                        b.dispatch([wg_a, wg_a, 6]).unwrap();
+                    }
+
+                    if deform_mode != 4 {
+                        let wg_b = (self.lunar_cube_b.res + 15) / 16;
+                        b.bind_descriptor_sets(
+                            PipelineBindPoint::Compute,
+                            self.lunar_bake_live_pipeline.layout().clone(),
+                            0,
+                            bake_live_ds_b,
+                        )
+                        .unwrap()
+                        .push_constants(
+                            self.lunar_bake_live_pipeline.layout().clone(),
+                            0,
+                            lunar_bake_live::BakeLivePC {
+                                body_id: 1,
+                                res: self.lunar_cube_b.res,
+                            },
+                        )
+                        .unwrap();
+                        unsafe {
+                            b.dispatch([wg_b, wg_b, 6]).unwrap();
+                        }
                     }
                 }
 
-                let body_count: u32 = if deform_mode == 4 { 1 } else { 4 };
+                let body_count: u32 = if deform_mode == 4 {
+                    1
+                } else if deform_mode == 7 {
+                    1 + vox.bombard_active_bodies()
+                } else {
+                    4
+                };
                 for body_id in 0..body_count {
                     b.bind_pipeline_compute(self.lunar_cull_pipeline.clone())
                         .unwrap()
@@ -1364,7 +2388,7 @@ impl SparseVoxelPipeline {
                         .push_constants(
                             self.lunar_cull_pipeline.layout().clone(),
                             0,
-                            sparse_lunar_cull::StagePC { body_id, stage: 0 },
+                            sparse_lunar_cull::StagePC { body_id, stage: 0, lod_mode: lod_u },
                         )
                         .unwrap();
                     unsafe {
@@ -1374,7 +2398,7 @@ impl SparseVoxelPipeline {
                     b.push_constants(
                         self.lunar_cull_pipeline.layout().clone(),
                         0,
-                        sparse_lunar_cull::StagePC { body_id, stage: 1 },
+                        sparse_lunar_cull::StagePC { body_id, stage: 1, lod_mode: lod_u },
                     )
                     .unwrap();
                     unsafe {
@@ -1385,7 +2409,7 @@ impl SparseVoxelPipeline {
                     b.push_constants(
                         self.lunar_cull_pipeline.layout().clone(),
                         0,
-                        sparse_lunar_cull::StagePC { body_id, stage: 2 },
+                        sparse_lunar_cull::StagePC { body_id, stage: 2, lod_mode: lod_u },
                     )
                     .unwrap();
                     unsafe {
@@ -1404,7 +2428,7 @@ impl SparseVoxelPipeline {
                         .push_constants(
                             self.lunar_fill_pipeline.layout().clone(),
                             0,
-                            sparse_lunar_fill::StagePC { body_id, stage: 0 },
+                            sparse_lunar_fill::StagePC { body_id, stage: 0, lod_mode: lod_u },
                         )
                         .unwrap();
                     unsafe {
@@ -1438,7 +2462,8 @@ impl SparseVoxelPipeline {
                 .unwrap()
                 .wait(None)
                 .unwrap();
-        }
+            false
+        };
         let vox_time = vox_start.elapsed();
 
         // =====================================================================
@@ -1473,6 +2498,8 @@ impl SparseVoxelPipeline {
                         max_pool_slots: self.max_pool_slots as u32,
                         max_solid_pos: MAX_SOLID_POS_SLOTS as u32,
                         solid_pass: 0,
+                        lod_mode: lod_u,
+                        max_draw_meta: self.max_draw_meta as u32,
                     },
                 )
                 .unwrap();
@@ -1493,6 +2520,8 @@ impl SparseVoxelPipeline {
                     max_pool_slots: self.max_pool_slots as u32,
                     max_solid_pos: MAX_SOLID_POS_SLOTS as u32,
                     solid_pass: 1,
+                    lod_mode: lod_u,
+                    max_draw_meta: self.max_draw_meta as u32,
                 },
             )
             .unwrap();
@@ -1524,7 +2553,138 @@ impl SparseVoxelPipeline {
             let guard = self.counters_readback.read().unwrap();
             out_c.copy_from_slice(&guard[..16]);
         }
-        (vox_time, mesh_time, out_c)
+
+        // Update Persistent Toroidal Clipmap Cache state if this frame was a clean persistent build/delta!
+        let overflowed = out_c[9] != 0
+            || (out_c[0] as usize) >= self.max_pool_slots
+            || (out_c[2] as usize) > self.max_solid_slots;
+        if can_persist && !overflowed {
+            if !used_delta {
+                self.clipmap_cache.build_cam_dir = cur_cam_dir;
+            }
+            self.clipmap_cache.valid = true;
+            self.clipmap_cache.preset_key = cur_preset_key;
+            self.clipmap_cache.rot_bits = cur_rot_bits;
+            self.clipmap_cache.model_center_d = model_center_d;
+            self.clipmap_cache.scale_vox_d = scale_vox_d;
+            self.clipmap_cache.clip_half = lod_clip_half;
+            self.clipmap_cache.base_lod = lod_base;
+            self.clipmap_cache.crater_sig = cur_crater_sig;
+            self.clipmap_cache.floating_origin_d = floating_origin_d;
+            self.clipmap_cache.min_cs = cur_min_cs;
+            self.clipmap_cache.hole_mins = cur_hole_mins;
+            self.clipmap_cache.last_mesh_cam_d = cur_cam_d;
+            self.clipmap_cache.last_frustum = cur_frustum;
+            self.clipmap_cache.last_out_c = out_c;
+        } else {
+            self.clipmap_cache.valid = false;
+        }
+
+        (vox_time, mesh_time, out_c, floating_origin_d, lod_base)
+    }
+
+    /// Build up to 64 pairwise-disjoint dirty chunk boxes covering ALL newly entered boundary slabs
+    /// and newly revealed inner-hole regions across all 16 Clipmap LOD levels!
+    /// Returns `None` if >64 boxes would be required (graceful fallback to full rebuild).
+    fn build_disjoint_dirty_boxes(
+        clip_dim: i64,
+        old_min_cs: &[glam::I64Vec3; CLIPMAP_NUM_LODS],
+        new_min_cs: &[glam::I64Vec3; CLIPMAP_NUM_LODS],
+        old_hole_mins: &[glam::I64Vec3; CLIPMAP_NUM_LODS],
+        new_hole_mins: &[glam::I64Vec3; CLIPMAP_NUM_LODS],
+    ) -> Option<([[u32; 4]; 64], u32, u32)> {
+        let mut boxes = [[0u32; 4]; 64];
+        let mut count = 0usize;
+        let mut lod_clear_mask = 0u32;
+        let half = clip_dim >> 1;
+
+        let mut push_box = |lod: usize, lo: glam::I64Vec3, hi: glam::I64Vec3| -> bool {
+            let x0 = lo.x.max(0);
+            let y0 = lo.y.max(0);
+            let z0 = lo.z.max(0);
+            let x1 = hi.x.min(clip_dim);
+            let y1 = hi.y.min(clip_dim);
+            let z1 = hi.z.min(clip_dim);
+            if x1 <= x0 || y1 <= y0 || z1 <= z0 {
+                return true;
+            }
+            if count >= 64 {
+                return false;
+            }
+            let packed_lo = (x0 as u32)
+                | ((y0 as u32) << 8)
+                | ((z0 as u32) << 16)
+                | ((lod as u32) << 24);
+            boxes[count] = [packed_lo, (x1 - x0) as u32, (y1 - y0) as u32, (z1 - z0) as u32];
+            count += 1;
+            true
+        };
+
+        for l in 0..CLIPMAP_NUM_LODS {
+            let d = new_min_cs[l] - old_min_cs[l];
+            let old_h_in_new = old_hole_mins[l] - d;
+            let new_h = new_hole_mins[l];
+            if d == glam::I64Vec3::ZERO && (l == 0 || old_h_in_new == new_h) {
+                continue;
+            }
+            if d.x.abs() >= clip_dim || d.y.abs() >= clip_dim || d.z.abs() >= clip_dim {
+                lod_clear_mask |= 1u32 << l;
+                if !push_box(l, glam::I64Vec3::ZERO, glam::I64Vec3::splat(clip_dim)) {
+                    return None;
+                }
+                continue;
+            }
+
+            let split_axis = |delta: i64| -> ((i64, i64), (i64, i64)) {
+                if delta > 0 {
+                    ((clip_dim - delta, clip_dim), (0, clip_dim - delta))
+                } else if delta < 0 {
+                    ((0, -delta), (-delta, clip_dim))
+                } else {
+                    ((0, 0), (0, clip_dim))
+                }
+            };
+            let ((nx0, nx1), (ox0, ox1)) = split_axis(d.x);
+            let ((ny0, ny1), (oy0, oy1)) = split_axis(d.y);
+            let ((nz0, nz1), (oz0, oz1)) = split_axis(d.z);
+
+            // 1..3: Disjoint newly entered outer boundary slabs (X, Y, Z)
+            if !push_box(l, glam::I64Vec3::new(nx0, 0, 0), glam::I64Vec3::new(nx1, clip_dim, clip_dim)) {
+                return None;
+            }
+            if !push_box(l, glam::I64Vec3::new(ox0, ny0, 0), glam::I64Vec3::new(ox1, ny1, clip_dim)) {
+                return None;
+            }
+            if !push_box(l, glam::I64Vec3::new(ox0, oy0, nz0), glam::I64Vec3::new(ox1, oy1, nz1)) {
+                return None;
+            }
+
+            // 4..9: For L > 0, newly revealed strips of `old_hole \ new_hole` inside old_overlap!
+            if l > 0 && old_h_in_new != new_h {
+                let rh_lo = old_h_in_new.max(glam::I64Vec3::new(ox0, oy0, oz0));
+                let rh_hi = (old_h_in_new + glam::I64Vec3::splat(half))
+                    .min(glam::I64Vec3::new(ox1, oy1, oz1));
+                if rh_lo.x < rh_hi.x && rh_lo.y < rh_hi.y && rh_lo.z < rh_hi.z {
+                    let nh_lo = new_h.max(rh_lo);
+                    let nh_hi = (new_h + glam::I64Vec3::splat(half)).min(rh_hi);
+                    if nh_lo.x >= nh_hi.x || nh_lo.y >= nh_hi.y || nh_lo.z >= nh_hi.z {
+                        if !push_box(l, rh_lo, rh_hi) {
+                            return None;
+                        }
+                    } else {
+                        // Exact 6-box subtraction `rh \ nh` (typically only 1 thin 1-chunk slab is non-empty!)
+                        if !push_box(l, rh_lo, glam::I64Vec3::new(nh_lo.x, rh_hi.y, rh_hi.z)) { return None; }
+                        if !push_box(l, glam::I64Vec3::new(nh_hi.x, rh_lo.y, rh_lo.z), rh_hi) { return None; }
+                        if !push_box(l, glam::I64Vec3::new(nh_lo.x, rh_lo.y, rh_lo.z), glam::I64Vec3::new(nh_hi.x, nh_lo.y, rh_hi.z)) { return None; }
+                        if !push_box(l, glam::I64Vec3::new(nh_lo.x, nh_hi.y, rh_lo.z), glam::I64Vec3::new(nh_hi.x, rh_hi.y, rh_hi.z)) { return None; }
+                        if !push_box(l, glam::I64Vec3::new(nh_lo.x, nh_lo.y, rh_lo.z), glam::I64Vec3::new(nh_hi.x, nh_hi.y, nh_lo.z)) { return None; }
+                        if !push_box(l, glam::I64Vec3::new(nh_lo.x, nh_lo.y, nh_hi.z), glam::I64Vec3::new(nh_hi.x, nh_hi.y, rh_hi.z)) { return None; }
+                    }
+                }
+            }
+        }
+
+        Some((boxes, count as u32, lod_clear_mask))
     }
 
     /// Profile exact isolated GPU times for Clear, Voxelize, Resolve, and Greedy stages (median of 5 runs).
@@ -1555,6 +2715,10 @@ impl SparseVoxelPipeline {
             max_pool_slots: max_pool,
             max_solid_slots: max_solid,
             solid_mode: solid_u,
+            lod_clip_half: 0,
+            cam_x: 0.0,
+            cam_y: 0.0,
+            cam_z: 0.0,
         };
 
         let clear_ds = self.cached_clear_ds.as_ref().unwrap().1.clone();
@@ -1612,6 +2776,7 @@ impl SparseVoxelPipeline {
                  .bind_descriptor_sets(PipelineBindPoint::Compute, self.deform_pipeline.layout().clone(), 0, deform_ds.clone()).unwrap()
                  .push_constants(self.deform_pipeline.layout().clone(), 0, sparse_deform::PushConstants {
                      model_to_voxel,
+                     cam_vox_clip: [0.0; 4],
                      size_x: dims.size_x as u32,
                      size_y: dims.size_y as u32,
                      size_z: dims.size_z as u32,
@@ -1639,6 +2804,7 @@ impl SparseVoxelPipeline {
                          solid_mode: solid_u,
                          max_pool_slots: max_pool,
                          tri_offset: skip_tris,
+                         lod_mode: 0,
                      }).unwrap();
                     unsafe { b.dispatch([gx, gy, 1]).unwrap(); }
                 }
@@ -1673,6 +2839,7 @@ impl SparseVoxelPipeline {
                          max_pool_slots: self.max_pool_slots as u32,
                          max_solid_slots: self.max_solid_slots as u32,
                          solid_mode: solid_u,
+                         lod_mode: 0,
                      }).unwrap();
                     unsafe { b.dispatch_indirect(self.indirect_buf.clone().slice(1..2)).unwrap(); }
                 }
@@ -1698,15 +2865,15 @@ impl SparseVoxelPipeline {
                     for body_id in 0..body_count {
                         b.bind_pipeline_compute(self.lunar_cull_pipeline.clone()).unwrap()
                          .bind_descriptor_sets(PipelineBindPoint::Compute, self.lunar_cull_pipeline.layout().clone(), 0, lc_ds.clone()).unwrap()
-                         .push_constants(self.lunar_cull_pipeline.layout().clone(), 0, sparse_lunar_cull::StagePC { body_id, stage: 0 }).unwrap();
+                         .push_constants(self.lunar_cull_pipeline.layout().clone(), 0, sparse_lunar_cull::StagePC { body_id, stage: 0, lod_mode: 0 }).unwrap();
                         unsafe { b.dispatch([1, 1, 1]).unwrap(); }
-                        b.push_constants(self.lunar_cull_pipeline.layout().clone(), 0, sparse_lunar_cull::StagePC { body_id, stage: 1 }).unwrap();
+                        b.push_constants(self.lunar_cull_pipeline.layout().clone(), 0, sparse_lunar_cull::StagePC { body_id, stage: 1, lod_mode: 0 }).unwrap();
                         unsafe { b.dispatch_indirect(self.indirect_buf.clone().slice(4..5)).unwrap(); }
-                        b.push_constants(self.lunar_cull_pipeline.layout().clone(), 0, sparse_lunar_cull::StagePC { body_id, stage: 2 }).unwrap();
+                        b.push_constants(self.lunar_cull_pipeline.layout().clone(), 0, sparse_lunar_cull::StagePC { body_id, stage: 2, lod_mode: 0 }).unwrap();
                         unsafe { b.dispatch([1, 1, 1]).unwrap(); }
                         b.bind_pipeline_compute(self.lunar_fill_pipeline.clone()).unwrap()
                          .bind_descriptor_sets(PipelineBindPoint::Compute, self.lunar_fill_pipeline.layout().clone(), 0, lf_ds.clone()).unwrap()
-                         .push_constants(self.lunar_fill_pipeline.layout().clone(), 0, sparse_lunar_fill::StagePC { body_id, stage: 0 }).unwrap();
+                         .push_constants(self.lunar_fill_pipeline.layout().clone(), 0, sparse_lunar_fill::StagePC { body_id, stage: 0, lod_mode: 0 }).unwrap();
                         unsafe { b.dispatch_indirect(self.indirect_buf.clone().slice(5..6)).unwrap(); }
                     }
                 }
@@ -1737,6 +2904,8 @@ impl SparseVoxelPipeline {
                      max_pool_slots: self.max_pool_slots as u32,
                      max_solid_pos: MAX_SOLID_POS_SLOTS as u32,
                      solid_pass: 0,
+                     lod_mode: 0,
+                     max_draw_meta: self.max_draw_meta as u32,
                  }).unwrap();
                 unsafe { b.dispatch_indirect(self.indirect_buf.clone().slice(2..3)).unwrap(); }
                 b.push_constants(self.greedy_pipeline.layout().clone(), 0, sparse_greedy::PushConstants {
@@ -1747,6 +2916,8 @@ impl SparseVoxelPipeline {
                      max_pool_slots: self.max_pool_slots as u32,
                      max_solid_pos: MAX_SOLID_POS_SLOTS as u32,
                      solid_pass: 1,
+                     lod_mode: 0,
+                     max_draw_meta: self.max_draw_meta as u32,
                  }).unwrap();
                 unsafe { b.dispatch_indirect(self.indirect_buf.clone().slice(3..4)).unwrap(); }
                 b.copy_buffer(CopyBufferInfo::buffers(self.counters.clone(), self.counters_readback.clone())).unwrap();
@@ -2273,6 +3444,7 @@ mod tests {
             camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
             tint_color: [0.85, 0.85, 0.85, 0.0],
             clip_params: [-1.0, 0.0, 0.0, 6.0],
+            camera_pos_lo: [0.0; 4],
         };
         let world_info = WorldInfoGpu {
             size_x: dims.size_x as u32,
@@ -2356,5 +3528,1567 @@ mod tests {
         println!("=== SHADOW + RENDER 2K (2560x1440) GPU BENCHMARK @ 53x ===");
         measure("Old (3 cascades, unbucketed)", &bufs_unbucketed, &sun_3c, 3, &mut shadow_sys, &mut renderer);
         measure("New (1 cascade + 6-face buckets)", &res.buffers, &sun_1c, 1, &mut shadow_sys, &mut renderer);
+    }
+
+    #[test]
+    fn clipmap_lod_reduces_chunks_and_quads_cleanly() {
+        let vk = HeadlessVulkan::new();
+        let mesh = build_preset_mesh(PolyModelPreset::MoonCollision);
+        let mut vox = MeshVoxelizerAnimation::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &mesh,
+        );
+
+        let scale = 35.0f32;
+        let radius = 65.28f32 * scale;
+        let (xz, y) = MeshVoxelizerAnimation::required_chunks_for_radius(radius, 8, 6);
+        let dims = WorldDimensions::new(xz, y, xz);
+        let center = glam::Vec3::new(
+            (dims.size_x * 16) as f32,
+            (dims.size_y * 16) as f32,
+            (dims.size_z * 16) as f32,
+        );
+        vox.set_scale(scale);
+        vox.set_radius_voxels(Some(radius));
+
+        let mut sparse = SparseVoxelPipeline::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &dims,
+        );
+
+        let r_nolod = sparse.voxelize_and_mesh_lod(&vox, &dims, 6.5, true, true, None);
+        let cam_overview = center + glam::Vec3::new(0.0, radius * 0.45, radius * 2.25);
+        let r_lod = sparse.voxelize_and_mesh_lod(
+            &vox,
+            &dims,
+            6.5,
+            true,
+            true,
+            Some(ClipmapLodConfig {
+                cam_vox_d: cam_overview.as_dvec3(),
+                model_center_d: None,
+                scale_vox_d: None,
+                clip_half: 48,
+                base_lod: 0,
+                frustum: None,
+            }),
+        );
+
+        assert!(r_lod.buffers.total_quads > 100_000, "LOD produced too few quads: {}", r_lod.buffers.total_quads);
+        assert!(
+            r_lod.buffers.total_quads * 3 < r_nolod.buffers.total_quads,
+            "Expected >=3x quad reduction at 35x overview: lod={} vs nolod={}",
+            r_lod.buffers.total_quads,
+            r_nolod.buffers.total_quads
+        );
+        assert!(
+            r_lod.active_chunks * 3 < r_nolod.active_chunks,
+            "Expected >=3x active chunk reduction at 35x overview: lod={} vs nolod={}",
+            r_lod.active_chunks,
+            r_nolod.active_chunks
+        );
+
+        // Also verify close-up crater camera (surface directly inside LOD 0!)
+        let cam_closeup = center + glam::Vec3::new(0.0, 0.0, radius * 0.44);
+        let r_close = sparse.voxelize_and_mesh_lod(
+            &vox,
+            &dims,
+            6.5,
+            true,
+            true,
+            Some(ClipmapLodConfig {
+                cam_vox_d: cam_closeup.as_dvec3(),
+                model_center_d: None,
+                scale_vox_d: None,
+                clip_half: 48,
+                base_lod: 0,
+                frustum: None,
+            }),
+        );
+        assert!(r_close.buffers.total_quads > 100_000);
+        assert!(
+            r_close.buffers.total_quads < r_nolod.buffers.total_quads,
+            "Close-up LOD should still have fewer quads than uniform LOD 0: close={} vs nolod={}",
+            r_close.buffers.total_quads,
+            r_nolod.buffers.total_quads
+        );
+    }
+
+    #[test]
+    fn lunar_bombardment_1km_meteors_and_craters_work_on_gpu() {
+        use crate::animations::mesh_voxelizer::MeteorBombardState;
+
+        let vk = HeadlessVulkan::new();
+        let mesh = build_preset_mesh(PolyModelPreset::LunarBombardment);
+        let mut vox = MeshVoxelizerAnimation::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &mesh,
+        );
+        let scale_vox = MeteorBombardState::REAL_MOON_SCALE_VOX;
+        let (xz, y) = MeshVoxelizerAnimation::required_chunks_for_radius(scale_vox, 8, 6);
+        let dims = WorldDimensions::new(xz, y, xz);
+        vox.set_radius_voxels(Some(scale_vox));
+
+        // Pass full 1:1 real-Moon dims directly to SparseVoxelPipeline::new (mirrors CLI `--model bombard`)
+        let mut sparse = SparseVoxelPipeline::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &dims,
+        );
+
+        let center = glam::Vec3::new(
+            (dims.size_x * 16) as f32,
+            (dims.size_y * 16) as f32,
+            (dims.size_z * 16) as f32,
+        );
+        let up_n = glam::Vec3::new(0.36, 0.88, 0.31).normalize();
+        let aim_dir = (-up_n).normalize();
+        let right = aim_dir.cross(glam::Vec3::X).normalize();
+        let cam_up = right.cross(aim_dir).normalize();
+
+        // Case 0: Moon ONLY (0 meteors, 0 craters)
+        let bombard_empty = MeteorBombardState::new();
+        let surf_r_vox = scale_vox * bombard_empty.surface_r_model_world(up_n);
+        let cam_pos = center + up_n * (surf_r_vox + 45_000.0);
+        let lod_cfg = Some(ClipmapLodConfig::with_frustum(
+            cam_pos,
+            32,
+            aim_dir,
+            right,
+            42f32.to_radians(),
+            16.0 / 9.0,
+            glam::Vec3::new(-0.44, 0.30, 0.85),
+        ));
+        let (bg0, nb0) = bombard_empty.to_gpu();
+        vox.set_bombard_data(&bg0, nb0);
+        let _ = sparse.voxelize_and_mesh_lod(&vox, &dims, 0.1, true, true, lod_cfg);
+        let r_moon = sparse.voxelize_and_mesh_lod(&vox, &dims, 0.1, true, true, lod_cfg);
+
+        // Case 1: 5 multi-shape 1 km meteorites in flight (0 craters)
+        let mut bombard = MeteorBombardState::new();
+        let (_, diam) = bombard.fire_meteorites(cam_pos, aim_dir, right, cam_up, center, scale_vox, 5);
+        assert!(diam >= 750.0 && diam <= 1300.0, "Meteor diameter should be ~1 km, got {}", diam);
+
+        for _ in 0..10 {
+            bombard.step(0.03, scale_vox);
+        }
+        let (bg, nb) = bombard.to_gpu();
+        assert_eq!(nb, 5, "All 5 fired meteorites should be in flight");
+        vox.set_bombard_data(&bg, nb);
+
+        let _ = sparse.voxelize_and_mesh_lod(&vox, &dims, 0.3, true, true, lod_cfg);
+        let r_flight = sparse.voxelize_and_mesh_lod(&vox, &dims, 0.3, true, true, lod_cfg);
+        assert!(r_flight.buffers.total_quads > 50_000);
+
+        // Step 2.5s more: all 5 meteorites slam into the exact visible lunar relief, carving 5 craters & launching ejecta!
+        for _ in 0..100 {
+            bombard.step(0.025, scale_vox);
+        }
+        assert!(
+            bombard.total_impacts >= 5,
+            "Expected all 5 meteorites to impact the Moon, got {}",
+            bombard.total_impacts
+        );
+        assert!(bombard.craters.len() >= 5);
+        // Verify each impact crater landed on the ACTUAL displaced terrain (not bare 0.88 sphere)!
+        for c in &bombard.craters {
+            assert!(
+                c.surface_r_model > 0.78 && c.surface_r_model < 0.96,
+                "Crater surface_r_model out of lunar relief range: {}",
+                c.surface_r_model
+            );
+        }
+        let (bg2, nb2) = bombard.to_gpu();
+        vox.set_bombard_data(&bg2, nb2);
+
+        let _ = sparse.voxelize_and_mesh_lod(&vox, &dims, 2.8, true, true, lod_cfg);
+        let r_impact = sparse.voxelize_and_mesh_lod(&vox, &dims, 2.8, true, true, lod_cfg);
+        assert!(r_impact.buffers.total_quads > 50_000);
+
+        // Case 3: Craters ONLY (0 ejecta), plus close-range 1 km zoom right inside the 5 overlapping craters!
+        let mut bg3 = bg2;
+        bg3.header[1] = 0.0;
+        vox.set_bombard_data(&bg3, 0);
+        let _ = sparse.voxelize_and_mesh_lod(&vox, &dims, 2.8, true, true, lod_cfg);
+        let r_craters_only = sparse.voxelize_and_mesh_lod(&vox, &dims, 2.8, true, true, lod_cfg);
+
+        let close_cam = center + up_n * (scale_vox * bombard.surface_r_model_world(up_n) + 1_000.0);
+        let close_lod = Some(ClipmapLodConfig::with_frustum(
+            close_cam,
+            32,
+            aim_dir,
+            right,
+            42f32.to_radians(),
+            16.0 / 9.0,
+            glam::Vec3::new(-0.44, 0.30, 0.85),
+        ));
+        let _ = sparse.voxelize_and_mesh_lod(&vox, &dims, 2.8, true, true, close_lod);
+        let r_close_craters = sparse.voxelize_and_mesh_lod(&vox, &dims, 2.8, true, true, close_lod);
+        assert!(
+            (r_close_craters.alloc_pool_slots as usize) < MAX_SPARSE_POOL_SLOTS,
+            "Close-up 5 overlapping craters must NOT overflow sparse pool! alloc={}",
+            r_close_craters.alloc_pool_slots
+        );
+
+        println!(
+            "Mode 4 1:1 Real Moon (Ø3.47Mv, relief_r={:.1}km):\n  MoonOnly:       {} quads, act={}, solid={} ({:.2}ms vox + {:.2}ms mesh)\n  Flight(5m):     {} quads, act={}, solid={} ({:.2}ms vox + {:.2}ms mesh)\n  Craters(5):     {} quads, act={}, solid={} ({:.2}ms vox + {:.2}ms mesh)\n  Close1km(5cr):  {} quads, act={}, solid={} ({:.2}ms vox + {:.2}ms mesh)\n  Impact+Ej({}):   {} quads, act={}, solid={} ({:.2}ms vox + {:.2}ms mesh)",
+            surf_r_vox / 1000.0,
+            r_moon.buffers.total_quads, r_moon.active_chunks, r_moon.solid_interior_chunks,
+            r_moon.vox_time.as_secs_f64() * 1000.0, r_moon.mesh_time.as_secs_f64() * 1000.0,
+            r_flight.buffers.total_quads, r_flight.active_chunks, r_flight.solid_interior_chunks,
+            r_flight.vox_time.as_secs_f64() * 1000.0, r_flight.mesh_time.as_secs_f64() * 1000.0,
+            r_craters_only.buffers.total_quads, r_craters_only.active_chunks, r_craters_only.solid_interior_chunks,
+            r_craters_only.vox_time.as_secs_f64() * 1000.0, r_craters_only.mesh_time.as_secs_f64() * 1000.0,
+            r_close_craters.buffers.total_quads, r_close_craters.active_chunks, r_close_craters.solid_interior_chunks,
+            r_close_craters.vox_time.as_secs_f64() * 1000.0, r_close_craters.mesh_time.as_secs_f64() * 1000.0,
+            nb2,
+            r_impact.buffers.total_quads, r_impact.active_chunks, r_impact.solid_interior_chunks,
+            r_impact.vox_time.as_secs_f64() * 1000.0, r_impact.mesh_time.as_secs_f64() * 1000.0,
+        );
+        // Verify zero clipping even when flying FAR into deep space (50,000 km & 200,000 km away!)
+        for &far_alt in &[50_000_000.0f32, 200_000_000.0f32] {
+            let far_cam = center + up_n * (surf_r_vox + far_alt);
+            let far_lod = Some(ClipmapLodConfig::with_frustum(
+                far_cam,
+                32,
+                aim_dir,
+                right,
+                42f32.to_radians(),
+                16.0 / 9.0,
+                glam::Vec3::new(-0.44, 0.30, 0.85),
+            ));
+            let _ = sparse.voxelize_and_mesh_lod(&vox, &dims, 2.8, true, true, far_lod);
+            let r_far = sparse.voxelize_and_mesh_lod(&vox, &dims, 2.8, true, true, far_lod);
+            assert!(
+                r_far.buffers.total_quads > 100 && r_far.active_chunks > 0,
+                "Moon got clipped at {:.0} km distance! quads={} act={}",
+                far_alt / 1000.0,
+                r_far.buffers.total_quads,
+                r_far.active_chunks
+            );
+            println!(
+                "  DeepSpace({:.0}k km): {} quads, act={}, solid={} ({:.2}ms vox + {:.2}ms mesh)",
+                far_alt / 1_000_000.0,
+                r_far.buffers.total_quads,
+                r_far.active_chunks,
+                r_far.solid_interior_chunks,
+                r_far.vox_time.as_secs_f64() * 1000.0,
+                r_far.mesh_time.as_secs_f64() * 1000.0,
+            );
+        }
+
+        assert!(
+            r_craters_only.active_chunks >= r_moon.active_chunks / 2,
+            "Craters should NOT lose Moon chunks! moon={} craters={}",
+            r_moon.active_chunks,
+            r_craters_only.active_chunks
+        );
+        assert!(
+            r_impact.buffers.total_quads >= r_moon.buffers.total_quads / 2,
+            "Impact+Ejecta should keep full Moon + ejecta quads! moon={} impact={}",
+            r_moon.buffers.total_quads,
+            r_impact.buffers.total_quads
+        );
+        let _ = &bombard_empty;
+    }
+
+    #[test]
+    fn floating_origin_sun_and_hypergiant_1m_precision() {
+        use crate::animations::mesh_voxelizer::MeteorBombardState;
+        use crate::chunk_renderer::ChunkRenderer;
+        use crate::shaders::vs;
+        use crate::sun::{ShadowMapSystem, Sun};
+        use crate::types::WorldInfoGpu;
+        use vulkano::format::Format;
+        use vulkano::image::{Image, ImageCreateInfo, ImageType, ImageUsage, view::ImageView};
+        use vulkano::memory::allocator::AllocationCreateInfo;
+
+        let vk = HeadlessVulkan::new();
+        let mesh = build_preset_mesh(PolyModelPreset::LunarBombardment);
+        let mut vox = MeshVoxelizerAnimation::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &mesh,
+        );
+        // Tiny nominal dims (8x6x8) — Floating-Origin Clipmap LOD handles ANY planetary/stellar scale!
+        let dims = WorldDimensions::new(8, 6, 8);
+        let bombard = MeteorBombardState::new();
+        let (bg, nb) = bombard.to_gpu();
+        vox.set_bombard_data(&bg, nb);
+
+        let mut sparse = SparseVoxelPipeline::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &dims,
+        );
+        let mut renderer = ChunkRenderer::new(
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            Format::B8G8R8A8_UNORM,
+        );
+        let mut shadow_sys = ShadowMapSystem::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+        );
+        let color_img = ImageView::new_default(
+            Image::new(
+                vk.memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::B8G8R8A8_UNORM,
+                    extent: [1280, 720, 1],
+                    usage: ImageUsage::COLOR_ATTACHMENT,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let depth_img = ImageView::new_default(
+            Image::new(
+                vk.memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::D32_SFLOAT,
+                    extent: [1280, 720, 1],
+                    usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::SAMPLED,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sun = Sun::new();
+        let up_n = glam::Vec3::new(0.36, 0.88, 0.31).normalize();
+        let raw_fwd = glam::Vec3::new(-0.74, 0.16, 0.65).normalize();
+        let fwd_h = (raw_fwd - up_n * raw_fwd.dot(up_n)).normalize();
+        let look_dir = (fwd_h * 0.90 - up_n * 0.44).normalize();
+        let cam_right = look_dir.cross(glam::Vec3::Y).normalize_or_zero();
+
+        println!("\n=== FLOATING-ORIGIN f64 STELLAR SCALE VERIFICATION (Sun Ø1.39B & Hypergiant Ø100B) ===");
+        let cases: &[(&str, f64, f64, bool)] = &[
+            ("Sun Ø1.39B @ 10m (1m vox!)", 1_392_700_000.0 / 1.76, 10.0, true),
+            ("Sun Ø1.39B @ 10M km DeepSpace", 1_392_700_000.0 / 1.76, 10_000_000_000.0, false),
+            ("Hypergiant Ø100B @ 10m (1m vox!)", 100_000_000_000.0 / 1.76, 10.0, true),
+            ("Hypergiant Ø100B @ 500M km DeepSpace", 100_000_000_000.0 / 1.76, 500_000_000_000.0, false),
+        ];
+
+        for &(label, scale_vox_d, alt_m, is_surface) in cases {
+            vox.set_radius_voxels(Some(scale_vox_d as f32));
+            let surf_r_d = scale_vox_d * bombard.surface_r_model_world(up_n) as f64;
+            let cam_d = up_n.as_dvec3() * (surf_r_d + alt_m);
+            let aim = if is_surface { look_dir } else { -up_n };
+            let right = if is_surface { cam_right } else { fwd_h };
+            let lod_cfg = Some(ClipmapLodConfig::with_frustum_d(
+                cam_d,
+                Some(glam::DVec3::ZERO),
+                Some(scale_vox_d),
+                32,
+                aim,
+                right,
+                42f32.to_radians(),
+                16.0 / 9.0,
+                sun.direction(),
+            ));
+            let _ = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, lod_cfg);
+            let res = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, lod_cfg);
+
+            println!(
+                "  {:<38} | base_lod={:>2} | ActCh={:>5} | Quads={:>8} | Vox={:>5.2}ms | Mesh={:>4.2}ms",
+                label,
+                res.base_lod,
+                res.active_chunks,
+                res.buffers.total_quads,
+                res.vox_time.as_secs_f64() * 1000.0,
+                res.mesh_time.as_secs_f64() * 1000.0,
+            );
+
+            if is_surface {
+                assert_eq!(res.base_lod, 0, "{label}: expected LOD 0 (1m voxels) at 10m altitude!");
+                assert!(
+                    res.active_chunks >= 200 && res.buffers.total_quads >= 50_000,
+                    "{label}: expected rich surface geometry, got act={} quads={}",
+                    res.active_chunks,
+                    res.buffers.total_quads,
+                );
+            } else {
+                assert!(res.base_lod >= 10, "{label}: expected high base_lod in deep space, got {}", res.base_lod);
+                assert!(
+                    res.active_chunks > 0 && res.buffers.total_quads > 100,
+                    "{label}: star clipped in deep space! act={} quads={}",
+                    res.active_chunks,
+                    res.buffers.total_quads,
+                );
+            }
+
+            // Also verify full Vulkan Shadow + Render pipeline runs cleanly with Floating-Origin uniforms!
+            let orig_d = res.floating_origin_d;
+            let cam_rel = (cam_d - orig_d).as_vec3();
+            let center_rel = (-orig_d).as_vec3();
+            let hi_d = ((cam_d - orig_d) / 32.0).floor() * 32.0;
+            let lo = ((cam_d - orig_d) - hi_d).as_vec3();
+            let view = glam::Mat4::look_to_rh(cam_rel, aim, glam::Vec3::Y);
+            let near_p = (alt_m * 0.025).clamp(0.15, 1.0e12) as f32;
+            let far_p = (alt_m + scale_vox_d * 10.0).min(1.0e16) as f32;
+            let proj = glam::Mat4::perspective_rh(42f32.to_radians(), 16.0 / 9.0, near_p, far_p);
+            let mvp = vs::MVP_Data {
+                model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                view: view.to_cols_array_2d(),
+                projection: proj.to_cols_array_2d(),
+                camera_pos: [hi_d.x as f32, hi_d.y as f32, hi_d.z as f32, 0.0],
+                tint_color: [0.85, 0.85, 0.85, 0.0],
+                clip_params: [-1.0, 0.0, 0.0, 7.0],
+                camera_pos_lo: [lo.x, lo.y, lo.z, 0.0],
+            };
+            let wi = WorldInfoGpu {
+                size_x: dims.size_x as u32,
+                size_y: dims.size_y as u32,
+                size_z: dims.size_z as u32,
+                ao_enabled: 7,
+            };
+            let mut sun_1c = if is_surface {
+                sun.gpu_data_model(cam_rel, 1_500.0)
+            } else {
+                sun.gpu_data_model(center_rel, (scale_vox_d * 1.15) as f32)
+            };
+            sun_1c.sun_color = [center_rel.x, center_rel.y, center_rel.z, (scale_vox_d * 0.88) as f32];
+            let fs = shadow_sys.render_shadow_map(
+                sync::now(vk.device.clone()).boxed(),
+                &res.buffers,
+                &sun_1c,
+                renderer.static_buffers.vertex_buffer.clone(),
+                renderer.static_buffers.index_buffer.clone(),
+                1,
+            );
+            let fr = renderer.render(
+                fs,
+                color_img.clone(),
+                depth_img.clone(),
+                mvp,
+                &res.buffers,
+                &wi,
+                &sun_1c,
+                &shadow_sys,
+            );
+            fr.then_signal_fence_and_flush().unwrap().wait(None).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_lod_lunar_scaling() {
+        use crate::chunk_renderer::ChunkRenderer;
+        use crate::shaders::vs;
+        use crate::sun::{ShadowMapSystem, Sun};
+        use crate::types::WorldInfoGpu;
+        use vulkano::format::Format;
+        use vulkano::image::{Image, ImageCreateInfo, ImageType, ImageUsage, view::ImageView};
+        use vulkano::memory::allocator::AllocationCreateInfo;
+
+        let vk = HeadlessVulkan::new();
+        let mesh = build_preset_mesh(PolyModelPreset::MoonCollision);
+        let mut vox = MeshVoxelizerAnimation::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &mesh,
+        );
+
+        println!("\n=== GPU MULTI-LOD CLIPMAP BENCHMARK (MoonCollision @ t=6.5, 42 deg Telephoto) ===");
+        println!(
+            "{:>5} | {:<14} | {:>13} | {:>7} | {:>10} | {:>9} | {:>7} | {:>7} | {:>7}",
+            "Scale", "Mode", "Grid (vox)", "ActCh", "Voxels", "Quads", "Vox ms", "Mesh ms", "VRAM MB"
+        );
+        println!("{}", "-".repeat(104));
+
+        let mut sparse = SparseVoxelPipeline::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &WorldDimensions::new(16, 16, 16),
+        );
+
+        let measure_run = |sparse: &mut SparseVoxelPipeline,
+                           vox: &MeshVoxelizerAnimation,
+                           dims: &WorldDimensions,
+                           lod: Option<ClipmapLodConfig>|
+         -> (f64, f64, SparseFrameResult) {
+            for _ in 0..3 {
+                let _ = sparse.voxelize_and_mesh_lod(vox, dims, 6.5, true, true, lod);
+            }
+            let mut tv = Vec::new();
+            let mut tm = Vec::new();
+            let mut last = None;
+            for _ in 0..7 {
+                let r = sparse.voxelize_and_mesh_lod(vox, dims, 6.5, true, true, lod);
+                tv.push(r.vox_time.as_secs_f64() * 1000.0);
+                tm.push(r.mesh_time.as_secs_f64() * 1000.0);
+                last = Some(r);
+            }
+            tv.sort_by(|a, b| a.total_cmp(b));
+            tm.sort_by(|a, b| a.total_cmp(b));
+            (tv[3], tm[3], last.unwrap())
+        };
+
+        for &scale in &[12.0f32, 35.0, 53.0, 150.0, 500.0, 1500.0] {
+            let radius = 65.28f32 * scale;
+            let (xz, y) = MeshVoxelizerAnimation::required_chunks_for_radius(radius, 8, 6);
+            let dims = WorldDimensions::new(xz, y, xz);
+            let center = glam::Vec3::new(
+                (dims.size_x * 16) as f32,
+                (dims.size_y * 16) as f32,
+                (dims.size_z * 16) as f32,
+            );
+            vox.set_scale(scale);
+            vox.set_radius_voxels(Some(radius));
+
+            if dims.total_chunks() <= MAX_SPARSE_VIRTUAL_CHUNKS {
+                let (vm, mm, r) = measure_run(&mut sparse, &vox, &dims, None);
+                println!(
+                    "{:>4.0}x | {:<14} | {:>4}x{:>4}x{:>4} | {:>7} | {:>10} | {:>9} | {:>7.2} | {:>7.2} | {:>7.1}",
+                    scale,
+                    "LOD OFF",
+                    xz * 32, y * 32, xz * 32,
+                    r.active_chunks,
+                    r.solid_voxels,
+                    r.buffers.total_quads,
+                    vm,
+                    mm,
+                    r.vram_bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+
+            let cam_overview = center + glam::Vec3::new(0.0, radius * 0.45, radius * 2.25);
+            let (vm, mm, r) = measure_run(
+                &mut sparse,
+                &vox,
+                &dims,
+                Some(ClipmapLodConfig {
+                    cam_vox_d: cam_overview.as_dvec3(),
+                    model_center_d: None,
+                    scale_vox_d: None,
+                    clip_half: 48,
+                    base_lod: 0,
+                    frustum: None,
+                }),
+            );
+            println!(
+                "{:>4.0}x | {:<14} | {:>4}x{:>4}x{:>4} | {:>7} | {:>10} | {:>9} | {:>7.2} | {:>7.2} | {:>7.1}",
+                scale,
+                "LOD ON (Overv)",
+                xz * 32, y * 32, xz * 32,
+                r.active_chunks,
+                r.solid_voxels,
+                r.buffers.total_quads,
+                vm,
+                mm,
+                r.vram_bytes as f64 / (1024.0 * 1024.0)
+            );
+
+            let cam_close = center + glam::Vec3::new(0.0, 0.0, radius * 0.42);
+            let (vm, mm, r) = measure_run(
+                &mut sparse,
+                &vox,
+                &dims,
+                Some(ClipmapLodConfig {
+                    cam_vox_d: cam_close.as_dvec3(),
+                    model_center_d: None,
+                    scale_vox_d: None,
+                    clip_half: 48,
+                    base_lod: 0,
+                    frustum: None,
+                }),
+            );
+            println!(
+                "{:>4.0}x | {:<14} | {:>4}x{:>4}x{:>4} | {:>7} | {:>10} | {:>9} | {:>7.2} | {:>7.2} | {:>7.1}",
+                scale,
+                "LOD ON (Close)",
+                xz * 32, y * 32, xz * 32,
+                r.active_chunks,
+                r.solid_voxels,
+                r.buffers.total_quads,
+                vm,
+                mm,
+                r.vram_bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
+
+        // Full 2K (2560x1440) Shadow + Render comparison at 53x & 150x!
+        let mut renderer = ChunkRenderer::new(
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            Format::B8G8R8A8_UNORM,
+        );
+        let mut shadow_sys = ShadowMapSystem::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+        );
+        let color_img = ImageView::new_default(
+            Image::new(
+                vk.memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::B8G8R8A8_UNORM,
+                    extent: [2560, 1440, 1],
+                    usage: ImageUsage::COLOR_ATTACHMENT,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let depth_img = ImageView::new_default(
+            Image::new(
+                vk.memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::D32_SFLOAT,
+                    extent: [2560, 1440, 1],
+                    usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::SAMPLED,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sun = Sun::new();
+
+        println!("\n=== FULL 2K (2560x1440) SHADOW + RENDER + UPDATE BENCHMARK ===");
+        for &(scale, use_lod, close_up, tag) in &[
+            (53.0f32, false, false, "53x     LOD OFF"),
+            (53.0f32, true, false, "53x     LOD ON (Orbit)"),
+            (1500.0f32, true, false, "1500x   LOD ON (Orbit)"),
+            (78280.0f32, true, false, "78280x  1:1 MOON (Orbit)"),
+            (78280.0f32, true, true, "78280x  1:1 MOON (100m!)"),
+        ] {
+            let radius = 65.28f32 * scale;
+            let (xz, y) = MeshVoxelizerAnimation::required_chunks_for_radius(radius, 8, 6);
+            let dims = WorldDimensions::new(xz, y, xz);
+            let center = glam::Vec3::new(
+                (dims.size_x * 16) as f32,
+                (dims.size_y * 16) as f32,
+                (dims.size_z * 16) as f32,
+            );
+            vox.set_scale(scale);
+            vox.set_radius_voxels(Some(radius));
+            let cam_pos = if close_up {
+                center + glam::Vec3::new(-0.14 * radius, 0.02 * radius, 0.34 * radius + 100.0)
+            } else {
+                center + glam::Vec3::new(0.0, radius * 0.45, radius * 2.25)
+            };
+            let lod_cfg = if use_lod {
+                let fwd = (center - cam_pos).normalize_or_zero();
+                let right = fwd.cross(glam::Vec3::Y).normalize_or_zero();
+                Some(ClipmapLodConfig::with_frustum(
+                    cam_pos,
+                    48,
+                    fwd,
+                    right,
+                    42f32.to_radians(),
+                    2560.0 / 1440.0,
+                    sun.direction(),
+                ))
+            } else {
+                None
+            };
+            let (vm, mm, res) = measure_run(&mut sparse, &vox, &dims, lod_cfg);
+            let view = glam::Mat4::look_at_rh(cam_pos, center, glam::Vec3::Y);
+            let near_p = if close_up { 0.5 } else { (radius * 0.02).clamp(2.0, 50_000.0) };
+            let proj = glam::Mat4::perspective_rh(42f32.to_radians(), 2560.0 / 1440.0, near_p, radius * 12.0);
+            let mvp = vs::MVP_Data {
+                model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                view: view.to_cols_array_2d(),
+                projection: proj.to_cols_array_2d(),
+                camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
+                tint_color: [0.85, 0.85, 0.85, 0.0],
+                clip_params: [-1.0, 0.0, 0.0, 6.0],
+                camera_pos_lo: [0.0; 4],
+            };
+            let wi = WorldInfoGpu {
+                size_x: dims.size_x as u32,
+                size_y: dims.size_y as u32,
+                size_z: dims.size_z as u32,
+                ao_enabled: if use_lod { 7 } else { 3 },
+            };
+            let sun_1c = sun.gpu_data_model(center, radius * 1.15);
+
+            let mut ts = Vec::new();
+            let mut tr = Vec::new();
+            for _ in 0..7 {
+                let t0 = Instant::now();
+                let fs = shadow_sys.render_shadow_map(
+                    sync::now(vk.device.clone()).boxed(),
+                    &res.buffers,
+                    &sun_1c,
+                    renderer.static_buffers.vertex_buffer.clone(),
+                    renderer.static_buffers.index_buffer.clone(),
+                    1,
+                );
+                fs.then_signal_fence_and_flush().unwrap().wait(None).unwrap();
+                ts.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                let t1 = Instant::now();
+                let fr = renderer.render(
+                    sync::now(vk.device.clone()).boxed(),
+                    color_img.clone(),
+                    depth_img.clone(),
+                    mvp,
+                    &res.buffers,
+                    &wi,
+                    &sun_1c,
+                    &shadow_sys,
+                );
+                fr.then_signal_fence_and_flush().unwrap().wait(None).unwrap();
+                tr.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
+            ts.sort_by(|a, b| a.total_cmp(b));
+            tr.sort_by(|a, b| a.total_cmp(b));
+            let total = vm + mm + ts[3] + tr[3];
+            println!(
+                "{:<24} | Quads={:>9} | Vox={:>5.2}ms | Mesh={:>5.2}ms | Shad={:>5.2}ms | Rend2K={:>5.2}ms | TOTAL={:>5.2}ms ({:>5.0} FPS)",
+                tag,
+                res.buffers.total_quads,
+                vm,
+                mm,
+                ts[3],
+                tr[3],
+                total,
+                1000.0 / total.max(0.01)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_real_moon_surface() {
+        use crate::animations::mesh_voxelizer::MeteorBombardState;
+        use crate::chunk_renderer::ChunkRenderer;
+        use crate::shaders::vs;
+        use crate::sun::{ShadowMapSystem, Sun};
+        use crate::types::WorldInfoGpu;
+        use vulkano::format::Format;
+        use vulkano::image::{Image, ImageCreateInfo, ImageType, ImageUsage, view::ImageView};
+        use vulkano::memory::allocator::AllocationCreateInfo;
+
+        let vk = HeadlessVulkan::new();
+        let mesh = build_preset_mesh(PolyModelPreset::LunarBombardment);
+        let mut vox = MeshVoxelizerAnimation::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &mesh,
+        );
+        let scale_vox = MeteorBombardState::REAL_MOON_SCALE_VOX;
+        let (xz, y) = MeshVoxelizerAnimation::required_chunks_for_radius(scale_vox, 8, 6);
+        let dims = WorldDimensions::new(xz, y, xz);
+        vox.set_radius_voxels(Some(scale_vox));
+        let bombard = MeteorBombardState::new();
+        let (bg, nb) = bombard.to_gpu();
+        vox.set_bombard_data(&bg, nb);
+
+        let mut sparse = SparseVoxelPipeline::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &dims,
+        );
+        let mut renderer = ChunkRenderer::new(
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            Format::B8G8R8A8_UNORM,
+        );
+        let mut shadow_sys = ShadowMapSystem::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+        );
+        let color_img = ImageView::new_default(
+            Image::new(
+                vk.memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::B8G8R8A8_UNORM,
+                    extent: [2560, 1440, 1],
+                    usage: ImageUsage::COLOR_ATTACHMENT,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let depth_img = ImageView::new_default(
+            Image::new(
+                vk.memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::D32_SFLOAT,
+                    extent: [2560, 1440, 1],
+                    usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::SAMPLED,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sun = Sun::new();
+
+        let center = glam::Vec3::new(
+            (dims.size_x * 16) as f32,
+            (dims.size_y * 16) as f32,
+            (dims.size_z * 16) as f32,
+        );
+        let moon_r = scale_vox * MeteorBombardState::MOON_BASE_R;
+        let up_n = glam::Vec3::new(0.36, 0.88, 0.31).normalize();
+        let raw_fwd = glam::Vec3::new(-0.74, 0.16, 0.65).normalize();
+        let fwd_h = (raw_fwd - up_n * raw_fwd.dot(up_n)).normalize();
+        let look_dir = (fwd_h * 0.90 - up_n * 0.44).normalize();
+
+        println!("\n=== 1:1 REAL MOON (Ø3.47Mv = 3,474.8 km) SURFACE-TO-ORBIT 2K BENCHMARK ===");
+        for &(alt_m, clip_half, tag) in &[
+            (10.0f32, 32u32, "10 m   (clip=32, 1m vox!)"),
+            (100.0f32, 32u32, "100 m  (clip=32, 1m vox!)"),
+            (1_000.0f32, 32u32, "1 km   (clip=32)"),
+            (10_000.0f32, 32u32, "10 km  (clip=32)"),
+            (45_000.0f32, 32u32, "45 km  (clip=32, Mode4)"),
+            (1_500_000.0f32, 32u32, "1500km (clip=32, Orbit)"),
+            (10.0f32, 48u32, "10 m   (clip=48, 1m vox!)"),
+        ] {
+            let cam_pos = center + up_n * (moon_r + alt_m);
+            let cam_right = look_dir.cross(glam::Vec3::Y).normalize_or_zero();
+            let lod_cfg = Some(ClipmapLodConfig::with_frustum(
+                cam_pos,
+                clip_half,
+                look_dir,
+                cam_right,
+                42f32.to_radians(),
+                2560.0 / 1440.0,
+                sun.direction(),
+            ));
+            for _ in 0..3 {
+                let _ = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, lod_cfg);
+            }
+            let mut tv = Vec::new();
+            let mut tm = Vec::new();
+            let mut last = None;
+            for _ in 0..7 {
+                let r = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, lod_cfg);
+                tv.push(r.vox_time.as_secs_f64() * 1000.0);
+                tm.push(r.mesh_time.as_secs_f64() * 1000.0);
+                last = Some(r);
+            }
+            tv.sort_by(|a, b| a.total_cmp(b));
+            tm.sort_by(|a, b| a.total_cmp(b));
+            let res = last.unwrap();
+
+            let orig_d = res.floating_origin_d;
+            let cam_d = cam_pos.as_dvec3();
+            let cam_rel = (cam_d - orig_d).as_vec3();
+            let center_rel = (center.as_dvec3() - orig_d).as_vec3();
+            let hi_d = ((cam_d - orig_d) / 32.0).floor() * 32.0;
+            let lo = ((cam_d - orig_d) - hi_d).as_vec3();
+            let view = glam::Mat4::look_to_rh(cam_rel, look_dir, glam::Vec3::Y);
+            let near_p = (alt_m * 0.025).clamp(0.15, 50_000.0);
+            let mut proj = glam::Mat4::perspective_rh(42f32.to_radians(), 2560.0 / 1440.0, near_p, alt_m + scale_vox * 12.0);
+            proj.y_axis.y *= -1.0;
+            let mvp = vs::MVP_Data {
+                model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                view: view.to_cols_array_2d(),
+                projection: proj.to_cols_array_2d(),
+                camera_pos: [hi_d.x as f32, hi_d.y as f32, hi_d.z as f32, 0.0],
+                tint_color: [0.85, 0.85, 0.85, 0.0],
+                clip_params: [-1.0, 0.0, 0.0, 7.0],
+                camera_pos_lo: [lo.x, lo.y, lo.z, 0.0],
+            };
+            let wi = WorldInfoGpu {
+                size_x: dims.size_x as u32,
+                size_y: dims.size_y as u32,
+                size_z: dims.size_z as u32,
+                ao_enabled: 7,
+            };
+            let mut sun_1c = if alt_m < moon_r * 0.25 {
+                sun.gpu_data_model(cam_rel, (alt_m * 6.0).clamp(1_500.0, scale_vox * 1.15))
+            } else {
+                sun.gpu_data_model(center_rel, scale_vox * 1.15)
+            };
+            sun_1c.sun_color = [center_rel.x, center_rel.y, center_rel.z, moon_r];
+
+            // Warm up Hi-Z pyramid (2 frames) so steady-state Two-Pass Hi-Z culling is measured accurately!
+            renderer.reset_hiz_history();
+            for _ in 0..2 {
+                let fs = shadow_sys.render_shadow_map_with_mdi(
+                    sync::now(vk.device.clone()).boxed(),
+                    &res.buffers,
+                    &sun_1c,
+                    renderer.static_buffers.vertex_buffer.clone(),
+                    renderer.static_buffers.index_buffer.clone(),
+                    1,
+                    res.mdi.as_ref(),
+                );
+                let fr = renderer.render_with_mdi(
+                    fs,
+                    color_img.clone(),
+                    depth_img.clone(),
+                    mvp,
+                    &res.buffers,
+                    &wi,
+                    &sun_1c,
+                    &shadow_sys,
+                    res.mdi.as_ref(),
+                    orig_d,
+                );
+                fr.then_signal_fence_and_flush().unwrap().wait(None).unwrap();
+            }
+
+            let mut ts = Vec::new();
+            let mut tr = Vec::new();
+            for _ in 0..7 {
+                let t0 = Instant::now();
+                let fs = shadow_sys.render_shadow_map_with_mdi(
+                    sync::now(vk.device.clone()).boxed(),
+                    &res.buffers,
+                    &sun_1c,
+                    renderer.static_buffers.vertex_buffer.clone(),
+                    renderer.static_buffers.index_buffer.clone(),
+                    1,
+                    res.mdi.as_ref(),
+                );
+                fs.then_signal_fence_and_flush().unwrap().wait(None).unwrap();
+                ts.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                let t1 = Instant::now();
+                let fr = renderer.render_with_mdi(
+                    sync::now(vk.device.clone()).boxed(),
+                    color_img.clone(),
+                    depth_img.clone(),
+                    mvp,
+                    &res.buffers,
+                    &wi,
+                    &sun_1c,
+                    &shadow_sys,
+                    res.mdi.as_ref(),
+                    orig_d,
+                );
+                fr.then_signal_fence_and_flush().unwrap().wait(None).unwrap();
+                tr.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
+            ts.sort_by(|a, b| a.total_cmp(b));
+            tr.sort_by(|a, b| a.total_cmp(b));
+            let (_, shad_q) = shadow_sys.last_shadow_mdi_stats();
+            let (_, _, _, p1_q, p2_q, occ_q) = renderer.last_hiz_mdi_stats();
+            let total = tv[3] + tm[3] + ts[3] + tr[3];
+            println!(
+                "{:<25} | ActCh={:>6} | Quads={:>7} (ShadQ={:>6}K, VisQ={:>5}K+{}K, HiZOcc={:>5}K) | Vox={:>4.2}ms | Mesh={:>4.2}ms | Shad={:>4.2}ms | Rend2K={:>4.2}ms | TOTAL={:>5.2}ms ({:>4.0} FPS)",
+                tag,
+                res.active_chunks,
+                res.buffers.total_quads,
+                shad_q / 1000,
+                p1_q / 1000,
+                p2_q / 1000,
+                occ_q / 1000,
+                tv[3],
+                tm[3],
+                ts[3],
+                tr[3],
+                total,
+                1000.0 / total.max(0.01),
+            );
+        }
+
+        // True procedural relief surface A/B (Legacy Single-Draw vs GPU MDI + Two-Pass Hi-Z)
+        let surf_r = scale_vox * bombard.surface_r_model_world(up_n);
+        println!("\n=== TRUE RELIEF SURFACE A/B (surf_r={:.1}km): LEGACY vs MDI+Hi-Z (2560x1440) ===", surf_r / 1000.0);
+        for &(alt_m, clip_half, tag) in &[
+            (10.0f32, 32u32, "Surf+10m  (clip=32)"),
+            (100.0f32, 32u32, "Surf+100m (clip=32)"),
+            (1_000.0f32, 32u32, "Surf+1km  (clip=32)"),
+            (10.0f32, 48u32, "Surf+10m  (clip=48)"),
+        ] {
+            let cam_pos = center + up_n * (surf_r + alt_m);
+            let cam_right = look_dir.cross(glam::Vec3::Y).normalize_or_zero();
+            let lod_cfg = Some(ClipmapLodConfig::with_frustum(
+                cam_pos,
+                clip_half,
+                look_dir,
+                cam_right,
+                42f32.to_radians(),
+                2560.0 / 1440.0,
+                sun.direction(),
+            ));
+            let res = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, lod_cfg);
+            let orig_d = res.floating_origin_d;
+            let cam_d = cam_pos.as_dvec3();
+            let cam_rel = (cam_d - orig_d).as_vec3();
+            let center_rel = (center.as_dvec3() - orig_d).as_vec3();
+            let hi_d = ((cam_d - orig_d) / 32.0).floor() * 32.0;
+            let lo = ((cam_d - orig_d) - hi_d).as_vec3();
+            let view = glam::Mat4::look_to_rh(cam_rel, look_dir, glam::Vec3::Y);
+            let near_p = (alt_m * 0.025).clamp(0.15, 50_000.0);
+            let mut proj = glam::Mat4::perspective_rh(42f32.to_radians(), 2560.0 / 1440.0, near_p, alt_m + scale_vox * 12.0);
+            proj.y_axis.y *= -1.0;
+            let mvp = vs::MVP_Data {
+                model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                view: view.to_cols_array_2d(),
+                projection: proj.to_cols_array_2d(),
+                camera_pos: [hi_d.x as f32, hi_d.y as f32, hi_d.z as f32, 0.0],
+                tint_color: [0.85, 0.85, 0.85, 0.0],
+                clip_params: [-1.0, 0.0, 0.0, 7.0],
+                camera_pos_lo: [lo.x, lo.y, lo.z, 0.0],
+            };
+            let wi = WorldInfoGpu {
+                size_x: dims.size_x as u32,
+                size_y: dims.size_y as u32,
+                size_z: dims.size_z as u32,
+                ao_enabled: 7,
+            };
+            let mut sun_1c = sun.gpu_data_model(cam_rel, (alt_m * 6.0).clamp(1_500.0, scale_vox * 1.15));
+            sun_1c.sun_color = [center_rel.x, center_rel.y, center_rel.z, surf_r];
+
+            // Legacy (mdi=None)
+            let mut lts = Vec::new();
+            let mut ltr = Vec::new();
+            for _ in 0..7 {
+                let t0 = Instant::now();
+                shadow_sys
+                    .render_shadow_map_with_mdi(
+                        sync::now(vk.device.clone()).boxed(),
+                        &res.buffers,
+                        &sun_1c,
+                        renderer.static_buffers.vertex_buffer.clone(),
+                        renderer.static_buffers.index_buffer.clone(),
+                        1,
+                        None,
+                    )
+                    .then_signal_fence_and_flush().unwrap().wait(None).unwrap();
+                lts.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                let t1 = Instant::now();
+                renderer
+                    .render_with_mdi(
+                        sync::now(vk.device.clone()).boxed(),
+                        color_img.clone(),
+                        depth_img.clone(),
+                        mvp,
+                        &res.buffers,
+                        &wi,
+                        &sun_1c,
+                        &shadow_sys,
+                        None,
+                        orig_d,
+                    )
+                    .then_signal_fence_and_flush().unwrap().wait(None).unwrap();
+                ltr.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
+            lts.sort_by(|a, b| a.total_cmp(b));
+            ltr.sort_by(|a, b| a.total_cmp(b));
+
+            // MDI + Two-Pass Hi-Z (2 warmup frames + 7 measured)
+            renderer.reset_hiz_history();
+            for _ in 0..2 {
+                let fs = shadow_sys.render_shadow_map_with_mdi(
+                    sync::now(vk.device.clone()).boxed(),
+                    &res.buffers,
+                    &sun_1c,
+                    renderer.static_buffers.vertex_buffer.clone(),
+                    renderer.static_buffers.index_buffer.clone(),
+                    1,
+                    res.mdi.as_ref(),
+                );
+                renderer
+                    .render_with_mdi(
+                        fs,
+                        color_img.clone(),
+                        depth_img.clone(),
+                        mvp,
+                        &res.buffers,
+                        &wi,
+                        &sun_1c,
+                        &shadow_sys,
+                        res.mdi.as_ref(),
+                        orig_d,
+                    )
+                    .then_signal_fence_and_flush().unwrap().wait(None).unwrap();
+            }
+            let mut mts = Vec::new();
+            let mut mtr = Vec::new();
+            for _ in 0..7 {
+                let t0 = Instant::now();
+                shadow_sys
+                    .render_shadow_map_with_mdi(
+                        sync::now(vk.device.clone()).boxed(),
+                        &res.buffers,
+                        &sun_1c,
+                        renderer.static_buffers.vertex_buffer.clone(),
+                        renderer.static_buffers.index_buffer.clone(),
+                        1,
+                        res.mdi.as_ref(),
+                    )
+                    .then_signal_fence_and_flush().unwrap().wait(None).unwrap();
+                mts.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                let t1 = Instant::now();
+                renderer
+                    .render_with_mdi(
+                        sync::now(vk.device.clone()).boxed(),
+                        color_img.clone(),
+                        depth_img.clone(),
+                        mvp,
+                        &res.buffers,
+                        &wi,
+                        &sun_1c,
+                        &shadow_sys,
+                        res.mdi.as_ref(),
+                        orig_d,
+                    )
+                    .then_signal_fence_and_flush().unwrap().wait(None).unwrap();
+                mtr.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
+            mts.sort_by(|a, b| a.total_cmp(b));
+            mtr.sort_by(|a, b| a.total_cmp(b));
+            let (_, shad_q) = shadow_sys.last_shadow_mdi_stats();
+            let (_, _, _, p1_q, p2_q, occ_q) = renderer.last_hiz_mdi_stats();
+            let leg_tot = lts[3] + ltr[3];
+            let mdi_tot = mts[3] + mtr[3];
+            println!(
+                "{:<20} | Quads={:>7} (ShadQ={:>5}K, VisQ={:>5}K+{}K, HiZOcc={:>4}K) | LEGACY: Shad={:>4.2} Rend={:>4.2} Tot={:>5.2}ms ({:>3.0} FPS) -> MDI+HiZ: Shad={:>4.2} Rend={:>4.2} Tot={:>5.2}ms ({:>3.0} FPS) [{:.2}x]",
+                tag,
+                res.buffers.total_quads,
+                shad_q / 1000,
+                p1_q / 1000,
+                p2_q / 1000,
+                occ_q / 1000,
+                lts[3],
+                ltr[3],
+                leg_tot,
+                1000.0 / leg_tot.max(0.01),
+                mts[3],
+                mtr[3],
+                mdi_tot,
+                1000.0 / mdi_tot.max(0.01),
+                leg_tot / mdi_tot.max(0.01),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_clipmap_persistence() {
+        use crate::animations::mesh_voxelizer::MeteorBombardState;
+        use crate::sun::Sun;
+
+        let vk = HeadlessVulkan::new();
+        let mesh = build_preset_mesh(PolyModelPreset::LunarBombardment);
+        let mut vox = MeshVoxelizerAnimation::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &mesh,
+        );
+        let dims = WorldDimensions::new(8, 6, 8);
+        let bombard = MeteorBombardState::new();
+        let (bg, nb) = bombard.to_gpu();
+        vox.set_bombard_data(&bg, nb);
+
+        let mut sparse = SparseVoxelPipeline::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &dims,
+        );
+        let sun = Sun::new();
+        let up_n = glam::Vec3::new(0.36, 0.88, 0.31).normalize();
+        let raw_fwd = glam::Vec3::new(-0.74, 0.16, 0.65).normalize();
+        let fwd_h = (raw_fwd - up_n * raw_fwd.dot(up_n)).normalize();
+        let right_h = fwd_h.cross(up_n).normalize();
+        let moon_scale_d = MeteorBombardState::REAL_MOON_SCALE_VOX as f64;
+        let hyper_scale_d = 100_000_000_000.0 / 1.76;
+
+        println!("\n=== CLIPMAP PERSISTENCE BENCHMARK (Steady / Rotate / Fly / Hypergiant) ===");
+
+        // Helper to measure median of N frames
+        let mut run_scenario = |label: &str,
+                                scale_d: f64,
+                                alt_m: f64,
+                                step_m: f64,
+                                rot_deg: f32,
+                                frames: usize| {
+            vox.set_radius_voxels(Some(scale_d as f32));
+            let surf_r_d = scale_d * bombard.surface_r_model_world(up_n) as f64;
+            let base_pos = up_n.as_dvec3() * (surf_r_d + alt_m);
+            let mut tv = Vec::with_capacity(frames);
+            let mut tm = Vec::with_capacity(frames);
+            let mut last_act = 0u32;
+            let mut last_quads = 0u32;
+            let mut last_vram = 0usize;
+
+            // Warmup frame 0 (cold build at this scenario)
+            let look0 = (fwd_h * 0.90 - up_n * 0.44).normalize();
+            let right0 = look0.cross(glam::Vec3::Y).normalize_or_zero();
+            let cfg0 = Some(ClipmapLodConfig::with_frustum_d(
+                base_pos,
+                Some(glam::DVec3::ZERO),
+                Some(scale_d),
+                32,
+                look0,
+                right0,
+                42f32.to_radians(),
+                16.0 / 9.0,
+                sun.direction(),
+            ));
+            let r0 = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, cfg0);
+            let cold_ms = (r0.vox_time + r0.mesh_time).as_secs_f64() * 1000.0;
+
+            for i in 1..=frames {
+                let ang = (i as f32 * rot_deg).to_radians();
+                let horiz = (fwd_h * ang.cos() + right_h * ang.sin()).normalize();
+                let look = (horiz * 0.90 - up_n * 0.44).normalize();
+                let right = look.cross(glam::Vec3::Y).normalize_or_zero();
+                let pos = base_pos + fwd_h.as_dvec3() * (i as f64 * step_m);
+                let cfg = Some(ClipmapLodConfig::with_frustum_d(
+                    pos,
+                    Some(glam::DVec3::ZERO),
+                    Some(scale_d),
+                    32,
+                    look,
+                    right,
+                    42f32.to_radians(),
+                    16.0 / 9.0,
+                    sun.direction(),
+                ));
+                let r = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, cfg);
+                tv.push(r.vox_time.as_secs_f64() * 1000.0);
+                tm.push(r.mesh_time.as_secs_f64() * 1000.0);
+                last_act = r.active_chunks;
+                last_quads = r.buffers.total_quads;
+                last_vram = r.vram_bytes;
+            }
+            tv.sort_by(|a, b| a.total_cmp(b));
+            tm.sort_by(|a, b| a.total_cmp(b));
+            let mid = frames / 2;
+            let avg_v: f64 = tv.iter().sum::<f64>() / frames as f64;
+            let avg_m: f64 = tm.iter().sum::<f64>() / frames as f64;
+            println!(
+                "{:<34} | Cold={:>5.2}ms | MedVox={:>5.2}ms | MedMesh={:>4.2}ms | AvgVM={:>5.2}ms | ActCh={:>5} | Quads={:>8} | VRAM={:>4.0}MB",
+                label,
+                cold_ms,
+                tv[mid],
+                tm[mid],
+                avg_v + avg_m,
+                last_act,
+                last_quads,
+                last_vram as f64 / (1024.0 * 1024.0),
+            );
+        };
+
+        run_scenario("Moon 10m   STEADY (still)", moon_scale_d, 10.0, 0.0, 0.0, 15);
+        run_scenario("Moon 10m   ROTATE (5 deg/f)", moon_scale_d, 10.0, 0.0, 5.0, 15);
+        run_scenario("Moon 10m   FLY (8m/f, slow)", moon_scale_d, 10.0, 8.0, 0.0, 20);
+        run_scenario("Moon 10m   FLY (64m/f, 2ch/f)", moon_scale_d, 10.0, 64.0, 0.0, 20);
+        run_scenario("Moon 1km   FLY (128m/f)", moon_scale_d, 1_000.0, 128.0, 0.0, 20);
+        run_scenario("Moon 45km  STEADY (Mode4)", moon_scale_d, 45_000.0, 0.0, 0.0, 15);
+        run_scenario("Moon 45km  ROTATE (5 deg/f)", moon_scale_d, 45_000.0, 0.0, 5.0, 15);
+        run_scenario("Moon 45km  FLY (2km/f)", moon_scale_d, 45_000.0, 2_000.0, 0.0, 20);
+        run_scenario("Hyper100B 10m STEADY", hyper_scale_d, 10.0, 0.0, 0.0, 15);
+        run_scenario("Hyper100B 10m FLY (64m/f)", hyper_scale_d, 10.0, 64.0, 0.0, 20);
+    }
+
+    #[test]
+    fn persistent_toroidal_clipmap_matches_full_rebuild() {
+        use crate::animations::mesh_voxelizer::MeteorBombardState;
+        use crate::sun::Sun;
+
+        let vk = HeadlessVulkan::new();
+        let mesh = build_preset_mesh(PolyModelPreset::LunarBombardment);
+        let mut vox = MeshVoxelizerAnimation::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &mesh,
+        );
+        let dims = WorldDimensions::new(8, 6, 8);
+        let scale_d = MeteorBombardState::REAL_MOON_SCALE_VOX as f64;
+        vox.set_radius_voxels(Some(scale_d as f32));
+        let bombard = MeteorBombardState::new();
+        let (bg, nb) = bombard.to_gpu();
+        vox.set_bombard_data(&bg, nb);
+
+        let mut sparse = SparseVoxelPipeline::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &dims,
+        );
+        let sun = Sun::new();
+        let up_n = glam::Vec3::new(0.36, 0.88, 0.31).normalize();
+        let raw_fwd = glam::Vec3::new(-0.74, 0.16, 0.65).normalize();
+        let fwd_h = (raw_fwd - up_n * raw_fwd.dot(up_n)).normalize();
+        let right_h = fwd_h.cross(up_n).normalize();
+        let surf_r_d = scale_d * bombard.surface_r_model_world(up_n) as f64;
+        let start_pos = up_n.as_dvec3() * (surf_r_d + 10.0);
+
+        let make_cfg = |pos: glam::DVec3, yaw_deg: f32| {
+            let a = yaw_deg.to_radians();
+            let horiz = (fwd_h * a.cos() + right_h * a.sin()).normalize();
+            let look = (horiz * 0.90 - up_n * 0.44).normalize();
+            let right = look.cross(glam::Vec3::Y).normalize_or_zero();
+            Some(ClipmapLodConfig::with_frustum_d(
+                pos,
+                Some(glam::DVec3::ZERO),
+                Some(scale_d),
+                32,
+                look,
+                right,
+                42f32.to_radians(),
+                16.0 / 9.0,
+                sun.direction(),
+            ))
+        };
+
+        // 1) Initial 360-deg persistent build
+        let r0 = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, make_cfg(start_pos, 0.0));
+        assert!(r0.buffers.total_quads > 100_000);
+
+        // 2) Path A: Zero-Work Cache Hit
+        let r_still = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, make_cfg(start_pos, 0.0));
+        assert_eq!(r_still.vox_time, Duration::ZERO, "Path A must skip voxelization!");
+        assert_eq!(r_still.mesh_time, Duration::ZERO, "Path A must skip meshing!");
+        assert_eq!(r_still.buffers.total_quads, r0.buffers.total_quads);
+        assert_eq!(r_still.solid_voxels, r0.solid_voxels);
+        assert_eq!(r_still.active_chunks, r0.active_chunks);
+
+        // 3) Path B: Rotate-Only Re-Mesh (45 deg pan)
+        let r_rot = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, make_cfg(start_pos, 45.0));
+        assert_eq!(r_rot.vox_time, Duration::ZERO, "Path B rotate must do 0.00ms voxelization!");
+        assert!(r_rot.buffers.total_quads > 100_000);
+
+        // 4) Path C: Fly 16 frames (64 m/frame = 1,024 m across 32 LOD0 chunks + LOD1..5 boundaries!)
+        let mut cur_pos = start_pos;
+        let mut last_delta = r_rot;
+        for step in 1..=16 {
+            cur_pos = start_pos + fwd_h.as_dvec3() * (step as f64 * 64.0)
+                + right_h.as_dvec3() * (step as f64 * 32.0);
+            last_delta = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, make_cfg(cur_pos, 45.0));
+        }
+
+        // 5) Compare final toroidal delta state vs a fresh Full Rebuild at the EXACT same final pose!
+        sparse.invalidate_clipmap_cache();
+        let fresh = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, make_cfg(cur_pos, 45.0));
+
+        let q_diff = (last_delta.buffers.total_quads as i64 - fresh.buffers.total_quads as i64).abs();
+        let a_diff = (last_delta.active_chunks as i64 - fresh.active_chunks as i64).abs();
+        let v_diff = (last_delta.solid_voxels as i128 - fresh.solid_voxels as i128).abs();
+        println!(
+            "Toroidal Delta vs Full Rebuild after 16-frame diagonal flight:\n  Delta: quads={} act={} vox={} (vox={:.2}ms, mesh={:.2}ms)\n  Fresh: quads={} act={} vox={} (vox={:.2}ms, mesh={:.2}ms)\n  Diff:  quads={} act={} vox={}",
+            last_delta.buffers.total_quads, last_delta.active_chunks, last_delta.solid_voxels,
+            last_delta.vox_time.as_secs_f64() * 1000.0, last_delta.mesh_time.as_secs_f64() * 1000.0,
+            fresh.buffers.total_quads, fresh.active_chunks, fresh.solid_voxels,
+            fresh.vox_time.as_secs_f64() * 1000.0, fresh.mesh_time.as_secs_f64() * 1000.0,
+            q_diff, a_diff, v_diff,
+        );
+        // Inside the camera frustum, quads must match within <0.2% (tiny horizon-margin edge diff only)
+        assert!(
+            q_diff <= (fresh.buffers.total_quads as i64) / 500 + 64,
+            "Toroidal delta quad mismatch vs fresh full rebuild: delta={} fresh={}",
+            last_delta.buffers.total_quads,
+            fresh.buffers.total_quads
+        );
+        assert!(
+            a_diff <= (fresh.active_chunks as i64) / 200 + 16,
+            "Toroidal delta active_chunks mismatch: delta={} fresh={}",
+            last_delta.active_chunks,
+            fresh.active_chunks
+        );
+        assert!(
+            v_diff <= (fresh.solid_voxels as i128) / 200 + 65536,
+            "Toroidal delta solid_voxels mismatch (possible slot leak!): delta={} fresh={}",
+            last_delta.solid_voxels,
+            fresh.solid_voxels
+        );
+    }
+
+    #[test]
+    fn mdi_hiz_occlusion_culls_shadows_and_preserves_visibility() {
+        use crate::animations::mesh_voxelizer::MeteorBombardState;
+        use crate::chunk_renderer::ChunkRenderer;
+        use crate::shaders::vs;
+        use crate::sun::{ShadowMapSystem, Sun};
+        use crate::types::WorldInfoGpu;
+        use vulkano::format::Format;
+        use vulkano::image::{Image, ImageCreateInfo, ImageType, ImageUsage, view::ImageView};
+        use vulkano::memory::allocator::AllocationCreateInfo;
+
+        let vk = HeadlessVulkan::new();
+        let mesh = build_preset_mesh(PolyModelPreset::LunarBombardment);
+        let mut vox = MeshVoxelizerAnimation::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &mesh,
+        );
+        let dims = WorldDimensions::new(8, 6, 8);
+        let scale_d = MeteorBombardState::REAL_MOON_SCALE_VOX as f64;
+        vox.set_radius_voxels(Some(scale_d as f32));
+        let bombard = MeteorBombardState::new();
+        let (bg, nb) = bombard.to_gpu();
+        vox.set_bombard_data(&bg, nb);
+
+        let mut sparse = SparseVoxelPipeline::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &dims,
+        );
+        let mut renderer = ChunkRenderer::new(
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            Format::B8G8R8A8_UNORM,
+        );
+        let mut shadow_sys = ShadowMapSystem::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+        );
+        let color_img = ImageView::new_default(
+            Image::new(
+                vk.memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::B8G8R8A8_UNORM,
+                    extent: [1280, 720, 1],
+                    usage: ImageUsage::COLOR_ATTACHMENT,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let depth_img = ImageView::new_default(
+            Image::new(
+                vk.memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::D32_SFLOAT,
+                    extent: [1280, 720, 1],
+                    usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::SAMPLED,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sun = Sun::new();
+        let up_n = glam::Vec3::new(0.36, 0.88, 0.31).normalize();
+        let raw_fwd = glam::Vec3::new(-0.74, 0.16, 0.65).normalize();
+        let fwd_h = (raw_fwd - up_n * raw_fwd.dot(up_n)).normalize();
+        let right_h = fwd_h.cross(up_n).normalize();
+        let surf_r_d = scale_d * bombard.surface_r_model_world(up_n) as f64;
+        let cam_d = up_n.as_dvec3() * (surf_r_d + 100.0);
+
+        let run_frame = |sparse: &mut SparseVoxelPipeline,
+                         renderer: &mut ChunkRenderer,
+                         shadow_sys: &mut ShadowMapSystem,
+                         yaw_deg: f32| {
+            let a = yaw_deg.to_radians();
+            let horiz = (fwd_h * a.cos() + right_h * a.sin()).normalize();
+            let look = (horiz * 0.90 - up_n * 0.44).normalize();
+            let right = look.cross(glam::Vec3::Y).normalize_or_zero();
+            let lod_cfg = Some(ClipmapLodConfig::with_frustum_d(
+                cam_d,
+                Some(glam::DVec3::ZERO),
+                Some(scale_d),
+                32,
+                look,
+                right,
+                42f32.to_radians(),
+                16.0 / 9.0,
+                sun.direction(),
+            ));
+            let res = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, lod_cfg);
+            let orig_d = res.floating_origin_d;
+            let cam_rel = (cam_d - orig_d).as_vec3();
+            let center_rel = (-orig_d).as_vec3();
+            let hi_d = ((cam_d - orig_d) / 32.0).floor() * 32.0;
+            let lo = ((cam_d - orig_d) - hi_d).as_vec3();
+            let view = glam::Mat4::look_to_rh(cam_rel, look, glam::Vec3::Y);
+            let mut proj = glam::Mat4::perspective_rh(42f32.to_radians(), 16.0 / 9.0, 2.5, scale_d as f32 * 10.0);
+            proj.y_axis.y *= -1.0;
+            let mvp = vs::MVP_Data {
+                model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                view: view.to_cols_array_2d(),
+                projection: proj.to_cols_array_2d(),
+                camera_pos: [hi_d.x as f32, hi_d.y as f32, hi_d.z as f32, 0.0],
+                tint_color: [0.85, 0.85, 0.85, 0.0],
+                clip_params: [-1.0, 0.0, 0.0, 7.0],
+                camera_pos_lo: [lo.x, lo.y, lo.z, 0.0],
+            };
+            let wi = WorldInfoGpu {
+                size_x: dims.size_x as u32,
+                size_y: dims.size_y as u32,
+                size_z: dims.size_z as u32,
+                ao_enabled: 7,
+            };
+            let mut sun_1c = sun.gpu_data_model(cam_rel, 1_500.0);
+            sun_1c.sun_color = [center_rel.x, center_rel.y, center_rel.z, (scale_d * 0.88) as f32];
+            let fs = shadow_sys.render_shadow_map_with_mdi(
+                sync::now(vk.device.clone()).boxed(),
+                &res.buffers,
+                &sun_1c,
+                renderer.static_buffers.vertex_buffer.clone(),
+                renderer.static_buffers.index_buffer.clone(),
+                1,
+                res.mdi.as_ref(),
+            );
+            let fr = renderer.render_with_mdi(
+                fs,
+                color_img.clone(),
+                depth_img.clone(),
+                mvp,
+                &res.buffers,
+                &wi,
+                &sun_1c,
+                shadow_sys,
+                res.mdi.as_ref(),
+                orig_d,
+            );
+            fr.then_signal_fence_and_flush().unwrap().wait(None).unwrap();
+            (res.buffers.total_quads, shadow_sys.last_shadow_mdi_stats(), renderer.last_hiz_mdi_stats())
+        };
+
+        // Frame 0: populates Hi-Z pyramid
+        let (tot0, (_, sh_q0), _) = run_frame(&mut sparse, &mut renderer, &mut shadow_sys, 0.0);
+        // Frame 1: steady camera -> Hi-Z actively culls occluded chunks behind terrain!
+        let (tot1, (sh_d1, sh_q1), (p1_d, occ_d, p2_d, p1_q, p2_q, occ_q)) =
+            run_frame(&mut sparse, &mut renderer, &mut shadow_sys, 0.0);
+        // Frame 2: sudden 35-deg pan -> Pass 2 catches newly disoccluded chunks (0% popping!)
+        let (_, _, (rp1_d, rocc_d, rp2_d, rp1_q, rp2_q, _)) =
+            run_frame(&mut sparse, &mut renderer, &mut shadow_sys, 35.0);
+
+        println!(
+            "MDI + Two-Pass Hi-Z Verification (total_quads={tot1}):\n  Shadow MDI: draws={sh_d1}, quads={sh_q1} ({:.1}% culled!)\n  Steady Hi-Z: Pass1={p1_d} draws ({p1_q} q), HiZ-Occluded={occ_d} ({occ_q} q), Pass2={p2_d} ({p2_q} q)\n  35-deg Pan:  Pass1={rp1_d} ({rp1_q} q), PrevOcc={rocc_d}, Pass2-Caught={rp2_d} ({rp2_q} q)",
+            100.0 * (1.0 - sh_q1 as f64 / tot1.max(1) as f64),
+        );
+        assert!(tot0 > 100_000 && tot1 == tot0);
+        assert!(sh_q0 < tot0 / 2, "Shadow ortho MDI should cull >50% of distant planet quads! sh={sh_q0} tot={tot0}");
+        assert!(p1_q < tot1, "Backface + frustum + Hi-Z should cull quads before vertex shader!");
+        assert!(occ_q > 0, "Steady surface view should have Hi-Z occluded chunks behind craters/horizon!");
+        assert!(rp2_d > 0 && rp2_q > 0, "Sudden 35-deg pan must trigger Pass-2 disocclusion catch-up!");
     }
 }

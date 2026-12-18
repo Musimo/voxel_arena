@@ -27,6 +27,7 @@ layout(push_constant) uniform PushConstants {
     uint max_pool_slots;
     uint max_solid_slots;
     uint solid_mode;
+    uint lod_mode; // 0 = uniform single-LOD, 1 = GPU Clipmap Multi-LOD
 } pc;
 
 layout(std430, set = 0, binding = 0) buffer PageTable {
@@ -126,13 +127,41 @@ void main() {
     uint xz_idx = active_xz_list[gl_WorkGroupID.x];
     uint min_cy = xz_bounds[xz_idx * 2u];
     uint max_cy = xz_bounds[xz_idx * 2u + 1u];
-    if (min_cy > max_cy || min_cy >= pc.size_y) return;
-    max_cy = min(max_cy, pc.size_y - 1u);
 
-    uint cx = xz_idx / pc.size_z;
-    uint cz = xz_idx - cx * pc.size_z;
-    uint yz = pc.size_y * pc.size_z;
-    uint cx_base = cx * yz + cz;
+    uint lod = 0u;
+    uint cx, cz, sy, stride_y, cx_base;
+    vec3 origin_vox = vec3(0.0);
+    float vox_step = 1.0;
+    uvec3 min_mod = uvec3(0u);
+    uint tc_x = 0u, tc_z = 0u;
+    if (pc.lod_mode != 0u) {
+        lod = xz_idx >> 14u;
+        uint rem = xz_idx & 16383u;
+        cx = rem >> 7u;
+        cz = rem & 127u;
+        sy = page_table[1];
+        uint hb = 4u + lod * 4u;
+        vec3 lod_orig_rel = uintBitsToFloat(uvec3(page_table[hb], page_table[hb + 1u], page_table[hb + 2u]));
+        uint pt_base = page_table[hb + 3u];
+        uint pm = page_table[68u + lod * 4u + 3u];
+        min_mod = uvec3(pm & 127u, (pm >> 7u) & 127u, (pm >> 14u) & 127u);
+        tc_x = (cx + min_mod.x) & 127u;
+        tc_z = (cz + min_mod.z) & 127u;
+        stride_y = 128u;
+        cx_base = pt_base + (tc_x << 14u) + tc_z;
+        vox_step = exp2(float(page_table[3] + lod));
+        origin_vox = lod_orig_rel;
+    } else {
+        cx = xz_idx / pc.size_z;
+        cz = xz_idx - cx * pc.size_z;
+        sy = pc.size_y;
+        stride_y = pc.size_z;
+        cx_base = cx * (pc.size_y * pc.size_z) + cz;
+    }
+
+    if (min_cy > max_cy || min_cy >= sy) return;
+    max_cy = min(max_cy, sy - 1u);
+    uint meta_w = 1u | (lod << 8u);
 
     uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
     uint col_voxels = 0u;
@@ -149,7 +178,8 @@ void main() {
             if (sh_has_parity == 0u) {
                 // Zero-barrier scalar fast-skip over empty air gaps between bodies/fragments!
                 while (cy <= max_cy) {
-                    uint sl = page_table[cx_base + cy * pc.size_z];
+                    uint cy_addr = (pc.lod_mode != 0u) ? (((cy + min_mod.y) & 127u) << 7u) : (cy * stride_y);
+                    uint sl = page_table[cx_base + cy_addr];
                     if (sl < pc.max_pool_slots) {
                         sh_slot = sl;
                         break;
@@ -162,7 +192,8 @@ void main() {
                 }
             } else {
                 sh_cy = cy;
-                sh_slot = page_table[cx_base + cy * pc.size_z];
+                uint cy_addr = (pc.lod_mode != 0u) ? (((cy + min_mod.y) & 127u) << 7u) : (cy * stride_y);
+                sh_slot = page_table[cx_base + cy_addr];
             }
             sh_any_one = 0u;
             sh_any_zero = 0u;
@@ -172,7 +203,8 @@ void main() {
 
         cy = sh_cy;
         if (cy > max_cy) break;
-        uint chunk_idx = cx_base + cy * pc.size_z;
+        uint cy_addr_cur = (pc.lod_mode != 0u) ? (((cy + min_mod.y) & 127u) << 7u) : (cy * stride_y);
+        uint chunk_idx = cx_base + cy_addr_cur;
 
         if (sh_slot < pc.max_pool_slots) {
             // Surface chunk allocated in Pass 1: 128-bit coalesced LDG.E.128 + 5-op prefix-XOR + STG.E.128!
@@ -220,7 +252,10 @@ void main() {
                     page_table[chunk_idx] = 0xFFFFFFFEu;
                     uint s_idx = atomicAdd(counters[2], 1u);
                     if (s_idx < pc.max_solid_slots) {
-                        solid_list[s_idx] = uvec4(cx, cy, cz, 1u);
+                        uvec3 store_c = (pc.lod_mode != 0u)
+                            ? uvec3(tc_x, (cy + min_mod.y) & 127u, tc_z)
+                            : uvec3(cx, cy, cz);
+                        solid_list[s_idx] = uvec4(store_c, meta_w);
                     }
                     col_voxels += 32768u;
                     col_active_chunks += 1u;
@@ -236,8 +271,14 @@ void main() {
                         uint cand = atomicAdd(counters[0], 1u);
                         if (cand < pc.max_pool_slots) {
                             page_table[chunk_idx] = cand;
-                            pool_coords[cand] = uvec4(cx, cy, cz, 1u);
-                            chunk_positions[cand] = vec4(float(cx * 32u), float(cy * 32u), float(cz * 32u), 0.0);
+                            uvec3 store_c = (pc.lod_mode != 0u)
+                                ? uvec3(tc_x, (cy + min_mod.y) & 127u, tc_z)
+                                : uvec3(cx, cy, cz);
+                            pool_coords[cand] = uvec4(store_c, meta_w);
+                            chunk_positions[cand] = vec4(
+                                origin_vox + vec3(float(cx), float(cy), float(cz)) * (32.0 * vox_step),
+                                (pc.lod_mode != 0u) ? vox_step : 0.0
+                            );
                             sh_slot = cand;
                         } else {
                             counters[9] = 1u;

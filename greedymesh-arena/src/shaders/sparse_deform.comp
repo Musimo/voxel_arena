@@ -2,11 +2,8 @@
 #extension GL_GOOGLE_include_directive : enable
 
 // Dedicated 1-Thread-Per-Unique-Vertex GPU Deformation Pre-Pass for SparseVoxelPipeline!
-//
-// Runs `deform_vertex` ONCE per unique vertex (~105K calls instead of 190K * 3 * 64 = 36.5M calls —
-// a 350x reduction vs original per-lane deform, and 5.5x fewer calls than 3-lane triangle deform!),
-// AND decouples the 1,000-line procedural deformation shader from `sparse_voxelize.comp` so the
-// rasterizer runs at ~28 registers/thread (2-3x higher SM occupancy on NVIDIA Blackwell!).
+// Also assigns a uniform per-body clipmap LOD level (stored in deformed_verts[vid].w)
+// so every small tumbling rock & orbital station sits strictly inside one LOD level (0 leaks!).
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -50,6 +47,7 @@ layout(std140, set = 0, binding = 2) uniform SandboxData {
 
 layout(push_constant) uniform PushConstants {
     mat4 model_to_voxel;
+    vec4 cam_vox_clip; // xyz = camera voxel pos, w = float(lod_clip_half) (0.0 = LOD off)
     uint size_x;
     uint size_y;
     uint size_z;
@@ -61,12 +59,35 @@ layout(push_constant) uniform PushConstants {
 
 #include "model_deform.glsl"
 
+uint pick_clipmap_lod(vec3 c_rel, float r_vox, vec3 cam_rel, int clip_half, uint base_lod) {
+    vec3 dist = abs(c_rel - cam_rel) + vec3(r_vox);
+    float max_d = max(dist.x, max(dist.y, dist.z));
+    for (uint L = 0u; L < 15u; ++L) {
+        float half_box = float(clip_half - 2) * exp2(float(5u + base_lod + L));
+        if (max_d < half_box) {
+            return L;
+        }
+    }
+    return 15u;
+}
+
 void main() {
     uint vid = gl_GlobalInvocationID.x;
     if (vid >= pc.vert_count) {
         return;
     }
+    g_deform_body_center = vec3(0.0);
+    g_deform_body_radius = 0.055;
     vec3 m = deform_vertex(vertices[vid]);
     vec3 v = (pc.model_to_voxel * vec4(m, 1.0)).xyz;
-    deformed_verts[vid] = vec4(v, 0.0);
+    float lod_f = 0.0;
+    if (pc.cam_vox_clip.w > 0.5) {
+        uint packed = uint(round(pc.cam_vox_clip.w));
+        int clip_half = int(packed & 255u);
+        uint base_lod = packed >> 8u;
+        vec3 c_vox = (pc.model_to_voxel * vec4(g_deform_body_center, 1.0)).xyz;
+        float r_vox = length(pc.model_to_voxel[0].xyz) * g_deform_body_radius + 4.0;
+        lod_f = float(pick_clipmap_lod(c_vox, r_vox, pc.cam_vox_clip.xyz, clip_half, base_lod));
+    }
+    deformed_verts[vid] = vec4(v, lod_f);
 }

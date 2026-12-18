@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 use vulkano::{
     Validated, VulkanError, VulkanLibrary, VulkanObject,
     device::{
@@ -28,7 +28,8 @@ use winit::{
 
 use crate::animations::gpu_morph_animation::{GpuMorphAnimation, MorphPattern};
 use crate::animations::mesh_voxelizer::{
-    MeshVoxelizerAnimation, MoonSandboxState, PolyMesh, PolyModelPreset, build_preset_mesh,
+    MeshVoxelizerAnimation, MeteorBombardState, MoonSandboxState, PolyMesh, PolyModelPreset,
+    build_preset_mesh,
 };
 use crate::bench::BenchmarkSystem;
 use crate::camera::Camera;
@@ -36,7 +37,9 @@ use crate::chunk_renderer::ChunkRenderer;
 use crate::mesher::{Mesher, MesherRegistration};
 use crate::race::{RaceArena, RaceScenario};
 use crate::shaders::vs;
-use crate::sparse_voxel::{MAX_SPARSE_VIRTUAL_CHUNKS, SparseVoxelPipeline};
+use crate::sparse_voxel::{
+    ClipmapLodConfig, MAX_SPARSE_VIRTUAL_CHUNKS, SparseMdiData, SparseVoxelPipeline,
+};
 use crate::sun::{ShadowMapSystem, Sun};
 use crate::types::{GpuWorldBuffers, WorldDimensions, WorldGenParams, WorldInfoGpu};
 use crate::verifier;
@@ -98,9 +101,16 @@ pub struct App {
     model_deform: bool,
     model_floor: bool,
     model_paused: bool,
-    model_scale: f32,
+    model_spin_enabled: bool,
+    model_rot_time: f32,
+    model_scale: f64,
     model_telephoto: bool,
+    model_lod: bool,
+    last_floating_origin_d: DVec3,
+    last_base_lod: u32,
+    last_mdi: Option<SparseMdiData>,
     moon_sandbox: MoonSandboxState,
+    moon_bombard: MeteorBombardState,
     cursor_pos: (f64, f64),
     rmb_looking: bool,
     mesh_voxelizer: Option<MeshVoxelizerAnimation>,
@@ -161,7 +171,11 @@ impl App {
                     );
                 })
         } else {
-            0
+            // Default to `warp_greedy` so Sparse GPU Clipmap LOD works out of the box without CLI flags!
+            registry
+                .iter()
+                .position(|r| r.info.id == "warp_greedy")
+                .unwrap_or(0)
         };
 
         App {
@@ -199,9 +213,16 @@ impl App {
             model_deform: true,
             model_floor: false,
             model_paused: false,
+            model_spin_enabled: true,
+            model_rot_time: 0.0,
             model_scale: 1.0,
             model_telephoto: true,
+            model_lod: true,
+            last_floating_origin_d: DVec3::ZERO,
+            last_base_lod: 0,
+            last_mdi: None,
             moon_sandbox: MoonSandboxState::new(),
+            moon_bombard: MeteorBombardState::new(),
             cursor_pos: (0.0, 0.0),
             rmb_looking: false,
             mesh_voxelizer: None,
@@ -333,7 +354,7 @@ impl App {
         let pos = Vec3::new(world_x * 0.12, 340.0 + world_x * 0.055, world_z * 0.12);
         let target = Vec3::new(world_x * 0.52, 24.0, world_z * 0.52);
         let dir = (target - pos).normalize();
-        self.camera.position = pos;
+        self.camera.set_position(pos);
         self.camera.pitch = dir.y.asin();
         self.camera.yaw = dir.z.atan2(dir.x);
         self.camera.speed = 320.0;
@@ -395,6 +416,7 @@ impl App {
         self.active_mesher = None;
         self.world_buffers = None;
         self.world_pipeline = None;
+        self.last_mdi = None;
 
         let vulkan = self.vulkan.as_ref().unwrap();
         let pipeline = WorldPipeline::new(
@@ -491,6 +513,7 @@ impl App {
         self.active_mesher = None;
         self.world_buffers = None;
         self.world_pipeline = None;
+        self.last_mdi = None;
         self.race_arena = None;
 
         self.race_scenario = scenario;
@@ -529,31 +552,121 @@ impl App {
         println!("===============================================================");
     }
 
+    fn is_floating_lod_active(&self) -> bool {
+        self.model_mode && self.model_lod && self.current_mesher_id() == "warp_greedy"
+    }
+
+    /// Single source of truth for `(model_center_d, scale_vox_d)` in full `f64` world space.
+    /// In Floating-Origin Clipmap LOD mode the planet stays anchored at `DVec3::ZERO` up to `10^{15}` m;
+    /// in finite single-LOD/dense mode it is centered inside `[0..dims]`.
+    fn active_model_center_and_scale_d(&self) -> (DVec3, f64) {
+        let scale_vox_d = (self.model_base_radius as f64 * self.model_scale).max(8.0);
+        if self.is_floating_lod_active() {
+            (DVec3::ZERO, scale_vox_d)
+        } else if let Some(dims) = &self.world_dims {
+            (
+                DVec3::new(
+                    (dims.size_x * 16) as f64,
+                    (dims.size_y * 16) as f64,
+                    (dims.size_z * 16) as f64,
+                ),
+                scale_vox_d,
+            )
+        } else {
+            (
+                DVec3::new(
+                    (self.model_rd_xz * 16) as f64,
+                    (self.model_rd_y * 16) as f64,
+                    (self.model_rd_xz * 16) as f64,
+                ),
+                scale_vox_d,
+            )
+        }
+    }
+
     fn apply_model_overview_camera(&mut self) {
-        let wx = (self.model_rd_xz * 32) as f32;
-        let wy = (self.model_rd_y * 32) as f32;
-        let wz = (self.model_rd_xz * 32) as f32;
+        let (center_d, scale_vox_d) = self.active_model_center_and_scale_d();
+        let wx_d = (scale_vox_d * 2.85 + 24.0).max((self.model_rd_xz * 32) as f64);
+        let wy_d = (scale_vox_d * 2.75 + 24.0).max((self.model_rd_y * 32) as f64);
+        let fov_scale = (std::f32::consts::FRAC_PI_4.tan() / (self.camera.fov * 0.5).tan()) as f64;
+
+        if self.model_preset == PolyModelPreset::LunarBombardment {
+            // Dramatic low-mid lunar orbit (~45 km on Moon, scales cleanly to Sun/Hypergiant!)
+            let up_n = Vec3::new(0.36, 0.88, 0.31).normalize();
+            let surf_r_d = scale_vox_d * self.moon_bombard.surface_r_model_world(up_n) as f64;
+            let raw_fwd = Vec3::new(-0.74, 0.16, 0.65).normalize();
+            let fwd_h = (raw_fwd - up_n * raw_fwd.dot(up_n)).normalize();
+            let alt_d = (surf_r_d * 0.026).clamp(48.0, (surf_r_d * 0.12).max(48_000.0));
+            let pos_d = center_d + up_n.as_dvec3() * (surf_r_d + alt_d);
+            let look_dir = (fwd_h * 0.90 - up_n * 0.44).normalize();
+            self.camera.set_position_d(pos_d);
+            self.camera.pitch = look_dir.y.asin();
+            self.camera.yaw = look_dir.z.atan2(look_dir.x);
+            self.camera.near = (alt_d * 0.015).clamp(0.15, 1.0e12) as f32;
+            self.camera.far = (wx_d * 6.0 * fov_scale).max(10_000.0).min(1.0e16) as f32;
+            self.camera.speed = (alt_d * 0.65).clamp(60.0, 1.0e12) as f32;
+            return;
+        }
+
         // Telephoto 42-deg cinema lens compresses perspective for colossal planetary scale;
         // scale camera standoff by tan(45 deg) / tan(fov / 2) so framing stays identical at any FOV.
-        let target = Vec3::new(wx * 0.50, wy * 0.46, wz * 0.50);
-        let base_offset = Vec3::new(-wx * 0.42, wy * 0.22, -wz * 0.42);
-        let fov_scale = std::f32::consts::FRAC_PI_4.tan() / (self.camera.fov * 0.5).tan();
-        let pos = target + base_offset * fov_scale;
-        let dir = (target - pos).normalize();
-        self.camera.position = pos;
+        let target_d = center_d + DVec3::new(0.0, -wy_d * 0.04, 0.0);
+        let base_offset = DVec3::new(-wx_d * 0.42, wy_d * 0.22, -wx_d * 0.42);
+        let pos_d = target_d + base_offset * fov_scale;
+        let dir = (target_d - pos_d).normalize().as_vec3();
+        self.camera.set_position_d(pos_d);
         self.camera.pitch = dir.y.asin();
         self.camera.yaw = dir.z.atan2(dir.x);
-        self.camera.near = (wx * 0.0005).clamp(0.1, 8.0);
-        self.camera.far = (wx * 4.5 * fov_scale).max(10000.0);
-        self.camera.speed = (wx * 0.55 * fov_scale.sqrt()).clamp(60.0, 12000.0);
+        self.camera.near = (wx_d * 0.002).clamp(0.15, 1.0e12) as f32;
+        self.camera.far = (wx_d * 6.0 * fov_scale).max(10_000.0).min(1.0e16) as f32;
+        self.camera.speed = (wx_d * 0.55 * fov_scale.sqrt()).clamp(60.0, 1.0e12) as f32;
     }
 
     fn compute_model_max_quads(chunk_count: usize) -> usize {
-        (chunk_count * 4000).clamp(4_000_000, 128_000_000)
+        chunk_count.saturating_mul(4000).clamp(4_000_000, 128_000_000)
     }
 
     fn is_sparse_model_active(&self) -> bool {
         self.model_mode && self.sparse_voxel.is_some()
+    }
+
+    fn active_lod_config(&self) -> Option<ClipmapLodConfig> {
+        if !self.model_lod {
+            return None;
+        }
+        let (center_d, scale_vox_d) = self.active_model_center_and_scale_d();
+        // Telephoto 42 deg -> clip_half=48 (~1.2 px/vox at 2K, crisp & fast close-ups!);
+        // Mode 4 1:1 Real Moon low-orbit -> clip_half=32 (2.25x fewer horizon chunks -> buttery 60-150+ FPS!);
+        // Wide 75 deg -> clip_half=32 (~1.1 px/vox at 2K!).
+        let clip_half = if self.model_preset == PolyModelPreset::LunarBombardment {
+            32
+        } else if self.model_telephoto {
+            48
+        } else {
+            32
+        };
+        Some(ClipmapLodConfig::with_frustum_d(
+            self.camera.position_d,
+            Some(center_d),
+            Some(scale_vox_d),
+            clip_half,
+            self.camera.forward(),
+            self.camera.right(),
+            self.camera.fov,
+            self.camera.aspect_ratio,
+            self.sun.direction(),
+        ))
+    }
+
+    fn compute_ao_flags(&self) -> u32 {
+        let mut flags = if self.ao_enabled { 1u32 } else { 0u32 };
+        if self.is_sparse_model_active() {
+            flags |= 2;
+            if self.model_lod {
+                flags |= 4;
+            }
+        }
+        flags
     }
 
     fn resize_model_volume_preserving_camera(&mut self, new_xz: usize, new_y: usize) {
@@ -576,17 +689,18 @@ impl App {
         let chunk_count = dims.total_chunks();
 
         // Keep exact relative camera offset to the model center & update far clip for huge scales
-        self.camera.position += new_center - old_center;
+        self.camera.translate(new_center - old_center);
         let wx = (new_xz * 32) as f32;
         let fov_scale = std::f32::consts::FRAC_PI_4.tan() / (self.camera.fov * 0.5).tan();
-        self.camera.near = (wx * 0.0005).clamp(0.1, 8.0);
-        self.camera.far = (wx * 4.5 * fov_scale).max(10000.0);
-        self.camera.speed = (wx * 0.55 * fov_scale.sqrt()).clamp(60.0, 12000.0);
+        self.camera.near = (wx * 0.002).clamp(0.15, 50_000.0);
+        self.camera.far = (wx * 5.0 * fov_scale).max(10000.0);
+        self.camera.speed = (wx * 0.55 * fov_scale.sqrt()).clamp(60.0, 15_000_000.0);
 
         if self.sparse_voxel.is_some() {
             // Ultra-fast sparse resize: zero WorldPipeline destroy/recreate!
+            let lod_cfg = self.active_lod_config();
             let mut wi = dims.to_gpu();
-            wi.ao_enabled = (if self.ao_enabled { 1 } else { 0 }) | 2;
+            wi.ao_enabled = self.compute_ao_flags();
             self.world_info = wi;
             self.world_dims = Some(dims);
             self.bench.reset_mesh_history();
@@ -596,15 +710,22 @@ impl App {
                 let vox = self.mesh_voxelizer.as_mut().unwrap();
                 if self.model_preset == PolyModelPreset::MoonSandbox {
                     vox.set_sandbox_data(&self.moon_sandbox.to_gpu());
+                } else if self.model_preset == PolyModelPreset::LunarBombardment {
+                    let (bg, nb) = self.moon_bombard.to_gpu();
+                    vox.set_bombard_data(&bg, nb);
                 }
-                sparse.voxelize_and_mesh(
+                sparse.voxelize_and_mesh_lod(
                     vox,
                     &dims,
                     self.animation_time,
                     self.model_solid,
                     self.model_deform,
+                    lod_cfg,
                 )
             };
+            self.last_floating_origin_d = res.floating_origin_d;
+            self.last_base_lod = res.base_lod;
+            self.last_mdi = res.mdi;
             self.last_voxelize_ms = res.vox_time.as_secs_f64() * 1000.0;
             self.cached_solid_voxels = res.solid_voxels;
             self.cached_active_chunks = res.active_chunks;
@@ -623,6 +744,7 @@ impl App {
         self.active_mesher = None;
         self.world_buffers = None;
         self.world_pipeline = None;
+        self.last_mdi = None;
 
         let vulkan = self.vulkan.as_ref().unwrap();
         let pipeline = WorldPipeline::new(
@@ -682,24 +804,67 @@ impl App {
         self.world_buffers = Some(buffers);
     }
 
-    fn apply_model_scale(&mut self, new_scale: f32) {
-        let max_chunks_cap = if self.is_sparse_model_active() {
-            MAX_SPARSE_VIRTUAL_CHUNKS
-        } else {
-            524_288
-        };
-        let clamped_scale = new_scale.max(0.10);
-        let radius = self.model_base_radius * clamped_scale;
+    fn apply_model_scale(&mut self, new_scale: f64) {
+        let base_r = (self.model_base_radius as f64).max(1.0);
+        let max_scale = 2.0e14 / base_r; // Up to Ø3.52e14 m (~2,350 AU) with 1-meter voxel accuracy!
+        let clamped_scale = new_scale.clamp(0.10, max_scale);
+        let radius_d = base_r * clamped_scale;
+        let old_scale = self.model_scale.max(0.01);
+
+        // Auto-enable Floating-Origin 16-level GPU Clipmap LOD when scaling past single-LOD 33.5M cap!
+        if self.is_sparse_model_active() && !self.model_lod {
+            let (req_xz, req_y) = MeshVoxelizerAnimation::required_chunks_for_radius(
+                radius_d.min(1.0e9) as f32,
+                self.model_base_rd_xz,
+                self.model_base_rd_y,
+            );
+            let req_chunks = req_xz.saturating_mul(req_y).saturating_mul(req_xz);
+            if radius_d > 1.0e8 || req_chunks > MAX_SPARSE_VIRTUAL_CHUNKS {
+                let old_center_d = DVec3::new(
+                    (self.model_rd_xz * 16) as f64,
+                    (self.model_rd_y * 16) as f64,
+                    (self.model_rd_xz * 16) as f64,
+                );
+                self.model_lod = true;
+                self.camera.translate_d(-old_center_d);
+                self.world_info.ao_enabled = self.compute_ao_flags();
+                println!("Auto-enabled Floating-Origin GPU Clipmap LOD (infinite scale up to 10^14+ m)!");
+            }
+        }
+
+        if self.is_floating_lod_active() {
+            // Infinite Floating-Origin LOD path: ZERO grid reallocation, ZERO usize chunk-cap ceiling!
+            self.model_scale = clamped_scale;
+            let scale_ratio = clamped_scale / old_scale;
+            self.camera.speed = (self.camera.speed as f64 * scale_ratio).clamp(0.25, 1.0e13) as f32;
+            if let Some(vox) = &mut self.mesh_voxelizer {
+                vox.set_scale(clamped_scale.min(1.0e30) as f32);
+                vox.set_radius_voxels(Some(radius_d.min(1.0e30) as f32));
+            }
+            self.title_dirty = true;
+            println!(
+                "Model scale: {}x (radius {} m | Floating-Origin LOD, 1m voxel precision)",
+                BenchmarkSystem::format_voxel_count_f64(self.model_scale),
+                BenchmarkSystem::format_voxel_count_f64(radius_d),
+            );
+            return;
+        }
+
+        let radius = radius_d as f32;
         let (req_xz, req_y) = MeshVoxelizerAnimation::required_chunks_for_radius(
             radius,
             self.model_base_rd_xz,
             self.model_base_rd_y,
         );
-
         let req_chunks = req_xz.saturating_mul(req_y).saturating_mul(req_xz);
+        let max_chunks_cap = if self.is_sparse_model_active() {
+            MAX_SPARSE_VIRTUAL_CHUNKS
+        } else {
+            524_288
+        };
         if req_chunks > max_chunks_cap {
             println!(
-                "Reached GPU virtual chunk limit ({}x{}x{} = {} chunks > {} max)",
+                "Reached single-LOD virtual chunk limit ({}x{}x{} = {} chunks > {} max)",
                 req_xz, req_y, req_xz, req_chunks, max_chunks_cap
             );
             return;
@@ -707,7 +872,7 @@ impl App {
 
         self.model_scale = clamped_scale;
         if let Some(vox) = &mut self.mesh_voxelizer {
-            vox.set_scale(self.model_scale);
+            vox.set_scale(self.model_scale as f32);
             vox.set_radius_voxels(Some(radius));
         }
 
@@ -718,7 +883,6 @@ impl App {
                     || self.model_rd_y > self.model_base_rd_y);
 
         if needs_grow {
-            // Add +2 chunk headroom when growing so consecutive + presses stay super smooth
             let mut target_xz = req_xz + 2;
             let mut target_y = req_y + 2;
             if target_xz.saturating_mul(target_y).saturating_mul(target_xz) > max_chunks_cap {
@@ -755,26 +919,40 @@ impl App {
         self.wait_gpu_idle();
         let mesh = self.resolve_model_mesh(preset);
         self.model_preset = mesh.preset;
-        if self.model_preset == PolyModelPreset::MoonSandbox {
-            self.moon_sandbox.reset();
-            self.rmb_looking = false;
-            self.release_cursor();
-        }
         if self.model_preset == PolyModelPreset::MoonCollision {
             // Start right from the beginning of the dramatic sequence
             self.animation_time = 0.0;
+            self.model_rot_time = 0.0;
         } else if self.model_preset == PolyModelPreset::MoonSandbox {
             self.moon_sandbox.reset();
+            self.moon_sandbox.spin_enabled = self.model_spin_enabled;
             self.rmb_looking = false;
             self.release_cursor();
             println!(
-                "  SANDBOX CONTROLS: LMB Drag/Fling = Grab & Smash Moons | RMB Hold = Look | R = Reset Moons"
+                "  SANDBOX CONTROLS: LMB Drag/Fling = Grab & Smash Moons | RMB Hold = Look | R = Reset | K = Toggle Spin"
+            );
+        } else if self.model_preset == PolyModelPreset::LunarBombardment {
+            self.moon_bombard.reset();
+            self.model_spin_enabled = false;
+            self.moon_bombard.spin_enabled = false;
+            self.rmb_looking = false;
+            self.release_cursor();
+            if self.is_sparse_model_active() {
+                self.model_lod = true;
+                self.world_info.ao_enabled = self.compute_ao_flags();
+            }
+            println!(
+                "  BOMBARDMENT CONTROLS (1:1 REAL MOON Ø3.47Mv): LMB = Shoot 1 km Meteorite | MMB / J = 5-Meteor Salvo | RMB Hold = Look | R = Reset | C = Orbit Cam | K = Spin"
             );
         }
         if let Some(vox) = &mut self.mesh_voxelizer {
             vox.set_mesh(&mesh);
+            vox.set_rotation_time(Some(self.model_rot_time));
             if self.model_preset == PolyModelPreset::MoonSandbox {
                 vox.set_sandbox_data(&self.moon_sandbox.to_gpu());
+            } else if self.model_preset == PolyModelPreset::LunarBombardment {
+                let (bg, nb) = self.moon_bombard.to_gpu();
+                vox.set_bombard_data(&bg, nb);
             }
             println!(
                 "Polygonal 3D Model -> {} ({} verts, {} tris)",
@@ -782,6 +960,12 @@ impl App {
                 vox.vert_count(),
                 vox.tri_count()
             );
+        }
+        if self.model_preset == PolyModelPreset::LunarBombardment && self.is_sparse_model_active() {
+            let real_moon_scale =
+                MeteorBombardState::REAL_MOON_SCALE_VOX as f64 / self.model_base_radius as f64;
+            self.apply_model_scale(real_moon_scale);
+            self.apply_model_overview_camera();
         }
         self.bench.reset_mesh_history();
         self.title_dirty = true;
@@ -796,15 +980,30 @@ impl App {
         self.model_base_rd_xz = rd_xz.max(4);
         self.model_base_rd_y = rd_y.max(3);
         self.model_base_radius = (self.model_base_rd_xz.min(self.model_base_rd_y) * 32) as f32 * 0.34;
-        self.model_scale = 1.0;
-        let (init_xz, init_y) = MeshVoxelizerAnimation::required_chunks_for_radius(
-            self.model_base_radius,
-            self.model_base_rd_xz,
-            self.model_base_rd_y,
-        );
-        self.model_rd_xz = init_xz;
-        self.model_rd_y = init_y;
+        let use_sparse_init = self.current_mesher_id() == "warp_greedy";
+        if preset == PolyModelPreset::LunarBombardment && use_sparse_init {
+            self.model_lod = true;
+            self.model_scale =
+                MeteorBombardState::REAL_MOON_SCALE_VOX as f64 / self.model_base_radius as f64;
+        } else {
+            self.model_scale = 1.0;
+        }
+        let init_radius_d = self.model_base_radius as f64 * self.model_scale;
+        if use_sparse_init && self.model_lod {
+            // Floating-Origin Clipmap LOD never needs an oversized finite grid!
+            self.model_rd_xz = self.model_base_rd_xz;
+            self.model_rd_y = self.model_base_rd_y;
+        } else {
+            let (init_xz, init_y) = MeshVoxelizerAnimation::required_chunks_for_radius(
+                init_radius_d as f32,
+                self.model_base_rd_xz,
+                self.model_base_rd_y,
+            );
+            self.model_rd_xz = init_xz;
+            self.model_rd_y = init_y;
+        }
         self.model_paused = false;
+        self.model_rot_time = self.animation_time;
 
         self.ao_enabled = true;
         self.shadows_enabled = true;
@@ -813,6 +1012,13 @@ impl App {
         self.model_preset = mesh.preset;
         if self.model_preset == PolyModelPreset::MoonSandbox {
             self.moon_sandbox.reset();
+            self.moon_sandbox.spin_enabled = self.model_spin_enabled;
+            self.rmb_looking = false;
+            self.release_cursor();
+        } else if self.model_preset == PolyModelPreset::LunarBombardment {
+            self.moon_bombard.reset();
+            self.model_spin_enabled = false;
+            self.moon_bombard.spin_enabled = false;
             self.rmb_looking = false;
             self.release_cursor();
         }
@@ -855,6 +1061,7 @@ impl App {
         self.active_mesher = None;
         self.world_buffers = None;
         self.world_pipeline = None;
+        self.last_mdi = None;
 
         let use_sparse = self.current_mesher_id() == "warp_greedy";
         let vulkan = self.vulkan.as_ref().unwrap();
@@ -862,8 +1069,9 @@ impl App {
         match &mut self.mesh_voxelizer {
             Some(vox) => {
                 vox.set_mesh(&mesh);
-                vox.set_scale(self.model_scale);
-                vox.set_radius_voxels(Some(self.model_base_radius * self.model_scale));
+                vox.set_scale(self.model_scale as f32);
+                vox.set_radius_voxels(Some(init_radius_d as f32));
+                vox.set_rotation_time(Some(self.model_rot_time));
             }
             None => {
                 let mut vox = MeshVoxelizerAnimation::new(
@@ -872,53 +1080,76 @@ impl App {
                     vulkan.memory_allocator.clone(),
                     &mesh,
                 );
-                vox.set_scale(self.model_scale);
-                vox.set_radius_voxels(Some(self.model_base_radius * self.model_scale));
+                vox.set_scale(self.model_scale as f32);
+                vox.set_radius_voxels(Some(init_radius_d as f32));
+                vox.set_rotation_time(Some(self.model_rot_time));
                 self.mesh_voxelizer = Some(vox);
             }
         }
 
+        self.camera.fov = if self.model_telephoto {
+            42.0_f32.to_radians()
+        } else {
+            75.0_f32.to_radians()
+        };
+        self.world_dims = Some(dims);
+        self.apply_model_overview_camera();
+
+        let vulkan = self.vulkan.as_ref().unwrap();
+        let device = vulkan.device.clone();
+        let queue = vulkan.queue.clone();
+        let mem_alloc = vulkan.memory_allocator.clone();
+
         if use_sparse {
             let mut sparse = SparseVoxelPipeline::new(
-                vulkan.device.clone(),
-                vulkan.queue.clone(),
-                vulkan.memory_allocator.clone(),
+                device,
+                queue,
+                mem_alloc,
                 &dims,
             );
+            let lod_cfg = self.active_lod_config();
             let res = {
                 let vox = self.mesh_voxelizer.as_mut().unwrap();
                 if self.model_preset == PolyModelPreset::MoonSandbox {
                     vox.set_sandbox_data(&self.moon_sandbox.to_gpu());
+                } else if self.model_preset == PolyModelPreset::LunarBombardment {
+                    let (bg, nb) = self.moon_bombard.to_gpu();
+                    vox.set_bombard_data(&bg, nb);
                 }
-                sparse.voxelize_and_mesh(
+                sparse.voxelize_and_mesh_lod(
                     vox,
                     &dims,
                     self.animation_time,
                     self.model_solid,
                     self.model_deform,
+                    lod_cfg,
                 )
             };
+            self.sparse_voxel = Some(sparse);
             let mut wi = dims.to_gpu();
-            wi.ao_enabled = (if self.ao_enabled { 1 } else { 0 }) | 2;
+            wi.ao_enabled = self.compute_ao_flags();
             self.world_info = wi;
             self.world_dims = Some(dims);
+            self.last_floating_origin_d = res.floating_origin_d;
+            self.last_base_lod = res.base_lod;
+            self.last_mdi = res.mdi;
             self.last_voxelize_ms = res.vox_time.as_secs_f64() * 1000.0;
             self.cached_solid_voxels = res.solid_voxels;
             self.cached_active_chunks = res.active_chunks;
             self.bench.reset_mesh_history();
             self.bench.record_mesh_only(
-                "Warp-Greedy (Sparse)",
+                if self.model_lod { "Warp-Greedy (Sparse+LOD)" } else { "Warp-Greedy (Sparse)" },
                 res.mesh_time,
                 (res.active_chunks as usize).max(1),
                 res.buffers.total_quads,
             );
             self.world_buffers = Some(res.buffers);
-            self.sparse_voxel = Some(sparse);
             println!(
-                "  Backend:    GPU SPARSE VIRTUAL CHUNKS (up to 33.5M virtual ch / ~1T voxels, 256M quads!)"
+                "  Backend:    FLOATING-ORIGIN GPU CLIPMAP LOD (16 sliding levels, f64 chunk basis, 1m precision to 10^14+ m!)"
             );
         } else {
             self.sparse_voxel = None;
+            self.last_mdi = None;
             let pipeline = WorldPipeline::new(
                 vulkan.device.clone(),
                 vulkan.queue.clone(),
@@ -986,13 +1217,6 @@ impl App {
             self.world_buffers = Some(buffers);
         }
         self.title_dirty = true;
-
-        self.camera.fov = if self.model_telephoto {
-            42.0_f32.to_radians()
-        } else {
-            75.0_f32.to_radians()
-        };
-        self.apply_model_overview_camera();
         self.sun.paused = true;
         // Dramatic NASA side-raking sunlight: crisp lunar terminator + glowing crescent background Earth!
         self.sun.elevation = 0.30;
@@ -1000,18 +1224,19 @@ impl App {
 
         println!("  SPACE LUNAR VOXELIZER CONTROLS:");
         println!("     Tab / M           - INSTANTLY switch greedy mesher live");
-        println!("     1 / 2 / 3         - Scene: Cratered Moon / Moon Collision / Moon Sandbox (Drag & Smash!)");
+        println!("     1 / 2 / 3 / 4     - Scene: Cratered Moon / Collision / Sandbox / Lunar Bombardment (1km Meteors!)");
         if self.model_custom_mesh.is_some() {
-            println!("     4                 - Custom loaded .obj model");
+            println!("     8                 - Custom loaded .obj model");
         }
-        println!("     LMB / RMB / R     - (Sandbox #3) LMB Drag/Fling moons | RMB Look | R Reset moons");
+        println!("     LMB / RMB / R     - (Sandbox #3) Drag/Fling | (Bombard #4) LMB Shoot 1km Meteor, MMB/J Salvo, R Reset");
+        println!("     O                 - Toggle GPU Multi-LOD Clipmap ON/OFF (compare FPS/quads live!)");
         println!("     T                 - Toggle Cinema Telephoto FOV (42 deg) vs Wide (75 deg)");
         println!("     X                 - Toggle Shape Deformation / Impact Physics ON/OFF");
-        println!("     H                 - Toggle Solid Fill (XOR) vs Hollow Surface Shell");
         println!("     F                 - Toggle Docking Floor ON/OFF");
         println!("     + / -             - Scale planetary size (auto-expands sparse volume, no clipping!)");
         println!("     ] / [             - Scale base voxel resolution");
-        println!("     P                 - Pause / Resume motion");
+        println!("     K                 - Stop / Resume planetary rotation (keeps Sandbox physics/drag active)");
+        println!("     P                 - Pause / Resume all motion & physics");
         println!("     C                 - Reset overview camera");
         println!("     V                 - Verify current greedy mesh exactness");
         println!("     6 / L             - Switch to Live Ocean Waves");
@@ -1352,6 +1577,12 @@ impl App {
             self.world_dims.as_ref(),
             self.world_buffers.as_ref(),
         ) {
+            if self.model_lod {
+                println!(
+                    "\nGPU Clipmap Multi-LOD is ON — press 'O' to switch to uniform LOD-0 before running exact dense CPU verification."
+                );
+                return;
+            }
             if dims.total_chunks() > 65_536 {
                 println!(
                     "\nSparse grid ({} virtual chunks) is too huge for CPU dense readback verification — zoom out with `-` (<= 65K chunks) to verify on CPU.",
@@ -1457,13 +1688,13 @@ impl App {
                 return;
             }
             KeyCode::KeyQ if pressed => {
-                self.camera.speed = (self.camera.speed * 0.5).max(1.0);
-                println!("Speed: {:.1}", self.camera.speed);
+                self.camera.speed = (self.camera.speed * 0.5).max(0.25);
+                println!("Speed: {:.2} vox/s", self.camera.speed);
                 return;
             }
             KeyCode::KeyE if pressed => {
-                self.camera.speed = (self.camera.speed * 2.0).min(10000.0);
-                println!("Speed: {:.1}", self.camera.speed);
+                self.camera.speed = (self.camera.speed * 2.0).min(1.0e13);
+                println!("Speed: {} vox/s", BenchmarkSystem::format_voxel_count_f64(self.camera.speed as f64));
                 return;
             }
             KeyCode::Escape if pressed => {
@@ -1543,7 +1774,7 @@ impl App {
                 }
                 KeyCode::Digit0 | KeyCode::KeyG => {
                     println!("Exiting Race Mode -> Normal 3D Viewer");
-                    self.camera.position = Vec3::new(32.0, 50.0, 32.0);
+                    self.camera.set_position(Vec3::new(32.0, 50.0, 32.0));
                     self.camera.speed = 50.0;
                     self.sun.paused = false;
                     self.generate_world();
@@ -1589,8 +1820,7 @@ impl App {
                 }
                 KeyCode::F6 => {
                     self.ao_enabled = !self.ao_enabled;
-                    let sparse_bit = if self.is_sparse_model_active() { 2 } else { 0 };
-                    self.world_info.ao_enabled = (if self.ao_enabled { 1 } else { 0 }) | sparse_bit;
+                    self.world_info.ao_enabled = self.compute_ao_flags();
                     println!("AO: {}", if self.ao_enabled { "ON" } else { "OFF" });
                 }
                 KeyCode::F12 => {
@@ -1611,7 +1841,7 @@ impl App {
                     self.recreate_swapchain = true;
                     self.shadows_enabled = true;
                     self.ao_enabled = true;
-                    self.camera.position = Vec3::new(32.0, 50.0, 32.0);
+                    self.camera.set_position(Vec3::new(32.0, 50.0, 32.0));
                     self.camera.speed = 50.0;
                     self.sun.paused = false;
                     self.generate_world();
@@ -1645,8 +1875,23 @@ impl App {
                         }
                     );
                 }
+                KeyCode::KeyK => {
+                    self.model_spin_enabled = !self.model_spin_enabled;
+                    self.moon_sandbox.spin_enabled = self.model_spin_enabled;
+                    self.moon_bombard.spin_enabled = self.model_spin_enabled;
+                    self.title_dirty = true;
+                    println!(
+                        "Planetary rotation: {}",
+                        if self.model_spin_enabled {
+                            "ON"
+                        } else {
+                            "STOPPED"
+                        }
+                    );
+                }
                 KeyCode::KeyP => {
                     self.model_paused = !self.model_paused;
+                    self.title_dirty = true;
                     println!(
                         "Model animation {}",
                         if self.model_paused {
@@ -1664,17 +1909,53 @@ impl App {
                         if self.model_deform { "ON" } else { "OFF (Rigid)" }
                     );
                 }
-                KeyCode::KeyH => {
-                    self.model_solid = !self.model_solid;
+                KeyCode::KeyO => {
+                    let (_, scale_vox_d) = self.active_model_center_and_scale_d();
+                    if self.model_lod {
+                        let (req_xz, req_y) = MeshVoxelizerAnimation::required_chunks_for_radius(
+                            scale_vox_d.min(1.0e9) as f32,
+                            self.model_base_rd_xz,
+                            self.model_base_rd_y,
+                        );
+                        let req_chunks = req_xz.saturating_mul(req_y).saturating_mul(req_xz);
+                        if scale_vox_d > 1.0e8 || req_chunks > MAX_SPARSE_VIRTUAL_CHUNKS {
+                            println!(
+                                "Cannot disable Floating-Origin GPU Clipmap LOD at {}x (exceeds 33.5M single-LOD cap) — zoom out with '-' first!",
+                                BenchmarkSystem::format_voxel_count_f64(self.model_scale),
+                            );
+                            return;
+                        }
+                        self.model_lod = false;
+                        self.last_floating_origin_d = DVec3::ZERO;
+                        self.last_base_lod = 0;
+                        let new_center_d = DVec3::new(
+                            (req_xz * 16) as f64,
+                            (req_y * 16) as f64,
+                            (req_xz * 16) as f64,
+                        );
+                        self.camera.translate_d(new_center_d);
+                        if req_xz != self.model_rd_xz || req_y != self.model_rd_y {
+                            self.model_rd_xz = req_xz;
+                            self.model_rd_y = req_y;
+                            let dims = WorldDimensions::new(req_xz, req_y, req_xz);
+                            self.world_dims = Some(dims);
+                            self.world_info = dims.to_gpu();
+                        }
+                    } else {
+                        let old_center_d = DVec3::new(
+                            (self.model_rd_xz * 16) as f64,
+                            (self.model_rd_y * 16) as f64,
+                            (self.model_rd_xz * 16) as f64,
+                        );
+                        self.model_lod = true;
+                        self.camera.translate_d(-old_center_d);
+                    }
+                    self.world_info.ao_enabled = self.compute_ao_flags();
                     self.bench.reset_mesh_history();
                     self.title_dirty = true;
                     println!(
-                        "Voxelization mode: {}",
-                        if self.model_solid {
-                            "SOLID (Watertight XOR)"
-                        } else {
-                            "HOLLOW SURFACE SHELL"
-                        }
+                        "GPU Multi-LOD Clipmap: {}",
+                        if self.model_lod { "ON (Floating-Origin 16 sliding levels)" } else { "OFF (uniform LOD 0)" }
                     );
                 }
                 KeyCode::KeyF => {
@@ -1688,9 +1969,15 @@ impl App {
                 KeyCode::Digit1 => self.switch_model_preset(PolyModelPreset::CrateredMoon),
                 KeyCode::Digit2 => self.switch_model_preset(PolyModelPreset::MoonCollision),
                 KeyCode::Digit3 => self.switch_model_preset(PolyModelPreset::MoonSandbox),
-                KeyCode::Digit4 => {
+                KeyCode::Digit4 => self.switch_model_preset(PolyModelPreset::LunarBombardment),
+                KeyCode::Digit8 => {
                     if self.model_custom_mesh.is_some() {
                         self.switch_model_preset(PolyModelPreset::CustomObj);
+                    }
+                }
+                KeyCode::KeyJ => {
+                    if self.is_moon_bombardment() {
+                        self.fire_bombard_meteor(5);
                     }
                 }
                 KeyCode::KeyR => {
@@ -1698,6 +1985,10 @@ impl App {
                         self.moon_sandbox.reset();
                         self.title_dirty = true;
                         println!("Moon Sandbox RESET — grab & fling either moon with LMB!");
+                    } else if self.is_moon_bombardment() {
+                        self.moon_bombard.reset();
+                        self.title_dirty = true;
+                        println!("Lunar Bombardment RESET — LMB to shoot 1 km meteorites, J/MMB for 5-meteor salvo!");
                     }
                 }
                 KeyCode::Digit5 | KeyCode::Digit9 => self.enter_race_mode(self.race_scenario),
@@ -1722,8 +2013,7 @@ impl App {
                 }
                 KeyCode::F6 => {
                     self.ao_enabled = !self.ao_enabled;
-                    let sparse_bit = if self.is_sparse_model_active() { 2 } else { 0 };
-                    self.world_info.ao_enabled = (if self.ao_enabled { 1 } else { 0 }) | sparse_bit;
+                    self.world_info.ao_enabled = self.compute_ao_flags();
                     println!("AO: {}", if self.ao_enabled { "ON" } else { "OFF" });
                 }
                 KeyCode::F12 => {
@@ -1744,7 +2034,7 @@ impl App {
                     self.camera.fov = std::f32::consts::FRAC_PI_2;
                     self.camera.near = 0.1;
                     self.camera.far = 10000.0;
-                    self.camera.position = Vec3::new(32.0, 50.0, 32.0);
+                    self.camera.set_position(Vec3::new(32.0, 50.0, 32.0));
                     self.camera.speed = 50.0;
                     self.sun.paused = false;
                     self.generate_world();
@@ -1893,6 +2183,48 @@ impl App {
         self.model_mode && self.model_preset == PolyModelPreset::MoonSandbox
     }
 
+    fn is_moon_bombardment(&self) -> bool {
+        self.model_mode && self.model_preset == PolyModelPreset::LunarBombardment
+    }
+
+    fn fire_bombard_meteor(&mut self, count: usize) {
+        let ray_dir = if self.cursor_captured || self.rmb_looking {
+            Some(self.camera.forward())
+        } else {
+            self.cursor_world_ray().map(|(_, rd)| rd)
+        };
+        if let Some(rd) = ray_dir {
+            let (center_d, scale_vox_d) = self.active_model_center_and_scale_d();
+            let fwd = self.camera.forward();
+            let right = self.camera.right();
+            let up = right.cross(fwd).normalize();
+            let (shape_name, diam_vox) = self.moon_bombard.fire_meteorites_d(
+                self.camera.position_d,
+                rd,
+                right,
+                up,
+                center_d,
+                scale_vox_d,
+                count,
+            );
+            self.title_dirty = true;
+            if count > 1 {
+                println!(
+                    "Fired {}-meteorite salvo (~{:.2} km diameter, mixed shapes!)",
+                    count,
+                    diam_vox / 1000.0
+                );
+            } else {
+                println!(
+                    "Fired 1 km meteorite: {} (Ø{:.0} vox = {:.2} km)",
+                    shape_name,
+                    diam_vox,
+                    diam_vox / 1000.0
+                );
+            }
+        }
+    }
+
     fn cursor_world_ray(&self) -> Option<(Vec3, Vec3)> {
         let window = self.window.as_ref()?;
         let size = window.inner_size();
@@ -1901,16 +2233,14 @@ impl App {
         }
         let ndc_x = (self.cursor_pos.0 as f32 / size.width as f32) * 2.0 - 1.0;
         let ndc_y = (self.cursor_pos.1 as f32 / size.height as f32) * 2.0 - 1.0;
-        let vp = self.camera.projection_matrix() * self.camera.view_matrix();
-        let inv_vp = vp.inverse();
-        let near_h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
-        let far_h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
-        if near_h.w.abs() < 1e-6 || far_h.w.abs() < 1e-6 {
-            return None;
-        }
-        let p_near = near_h.truncate() / near_h.w;
-        let p_far = far_h.truncate() / far_h.w;
-        let dir = (p_far - p_near).normalize_or_zero();
+        let tan_half_fov = (self.camera.fov * 0.5).tan();
+        let fwd = self.camera.forward();
+        let right = self.camera.right();
+        let up = right.cross(fwd).normalize();
+        let dir = (fwd
+            + right * (ndc_x * tan_half_fov * self.camera.aspect_ratio)
+            - up * (ndc_y * tan_half_fov))
+            .normalize_or_zero();
         if dir.length_squared() < 1e-6 {
             return None;
         }
@@ -1988,7 +2318,10 @@ impl App {
             return;
         }
 
-        let vulkan = match &self.vulkan {
+        let is_floating_lod = self.is_floating_lod_active();
+        let (model_center_d, model_scale_vox_d) = self.active_model_center_and_scale_d();
+
+        let vulkan = match &mut self.vulkan {
             Some(v) => v,
             None => return,
         };
@@ -2075,7 +2408,10 @@ impl App {
             return;
         }
 
-        let vulkan = match &self.vulkan {
+        let is_floating_lod = self.is_floating_lod_active();
+        let (model_center_d, model_scale_vox_d) = self.active_model_center_and_scale_d();
+
+        let vulkan = match &mut self.vulkan {
             Some(v) => v,
             None => return,
         };
@@ -2110,19 +2446,94 @@ impl App {
             self.recreate_swapchain = true;
         }
 
+        let orig_d = if is_floating_lod {
+            self.last_floating_origin_d
+        } else {
+            DVec3::ZERO
+        };
+
+        // Compute exact f64 surface distance FIRST so BOTH shadow frustum AND near/far clip planes
+        // stay razor-sharp from 1 m above a 100B m hypergiant out to 100M km deep space!
+        let mut model_surf_dist_d = 1000.0_f64;
+        if self.model_mode {
+            let (center_d, scale_vox_d) = (model_center_d, model_scale_vox_d);
+            let fov_scale = (std::f32::consts::FRAC_PI_4.tan() / (self.camera.fov * 0.5).tan()) as f64;
+            let rel_cam_d = self.camera.position_d - center_d;
+            let rel_len_d = rel_cam_d.length();
+            let rel_dir = (rel_cam_d / rel_len_d.max(1e-6)).as_vec3();
+            model_surf_dist_d = match self.model_preset {
+                PolyModelPreset::CrateredMoon => {
+                    let surf_r = scale_vox_d
+                        * MeteorBombardState::base_surface_r_model(rel_dir) as f64;
+                    (rel_len_d - surf_r).max(0.5)
+                }
+                PolyModelPreset::LunarBombardment => {
+                    let surf_r = scale_vox_d
+                        * self.moon_bombard.surface_r_model_world(rel_dir) as f64;
+                    let mut d_min = (rel_len_d - surf_r).max(0.5);
+                    for b in &self.moon_bombard.bodies {
+                        if b.active {
+                            let bp_d = center_d + b.pos_model.as_dvec3() * scale_vox_d;
+                            let db = (self.camera.position_d - bp_d).length()
+                                - b.radius_vox as f64 * 1.7;
+                            d_min = d_min.min(db.max(0.5));
+                        }
+                    }
+                    d_min
+                }
+                PolyModelPreset::MoonSandbox => {
+                    let ca_d = center_d + self.moon_sandbox.pos_a.as_dvec3() * scale_vox_d;
+                    let cb_d = center_d + self.moon_sandbox.pos_b.as_dvec3() * scale_vox_d;
+                    let da = (self.camera.position_d - ca_d).length() - scale_vox_d * 0.42;
+                    let db = (self.camera.position_d - cb_d).length()
+                        - scale_vox_d * 0.24 * self.moon_sandbox.scale_b as f64;
+                    da.min(db).max(0.5)
+                }
+                PolyModelPreset::MoonCollision => {
+                    if let Some(vox) = &self.mesh_voxelizer {
+                        let (_, ca, cb, rb, _) = vox.collision_impact_world_pos_rel(
+                            self.animation_time,
+                            center_d,
+                            orig_d,
+                            scale_vox_d,
+                        );
+                        let cam_rel = (self.camera.position_d - orig_d).as_vec3();
+                        let da = (cam_rel - ca).length() as f64 - scale_vox_d * 0.44;
+                        let db = (cam_rel - cb).length() as f64 - rb as f64 * 1.2;
+                        da.min(db).max(0.5)
+                    } else {
+                        (rel_len_d - scale_vox_d * 0.5).max(0.5)
+                    }
+                }
+                PolyModelPreset::CustomObj => (rel_len_d - scale_vox_d * 1.1).max(0.5),
+            };
+            self.camera.near = (model_surf_dist_d * 0.025).clamp(0.15, 1.0e12) as f32;
+            self.camera.far = (model_surf_dist_d + scale_vox_d * 10.0 * fov_scale)
+                .max(10_000.0)
+                .min(1.0e16) as f32;
+        }
+
         let mut sun_data = if self.model_mode {
-            if let Some(dims) = &self.world_dims {
-                let cx = (dims.size_x * 16) as f32;
-                let cy = (dims.size_y * 16) as f32;
-                let cz = (dims.size_z * 16) as f32;
-                let scene_r = cx.max(cy).max(cz);
-                self.sun.gpu_data_model(Vec3::new(cx, cy, cz), scene_r)
+            let (center_d, scale_vox_d) = (model_center_d, model_scale_vox_d);
+            let planet_r_d = scale_vox_d
+                * match self.model_preset {
+                    PolyModelPreset::CrateredMoon | PolyModelPreset::LunarBombardment => 1.05,
+                    _ => 1.35,
+                };
+            if is_floating_lod && model_surf_dist_d < planet_r_d * 0.25 {
+                // Close-up surface shadow cascade centered on camera (crisp crater/boulder shadows on any star!)
+                let cam_rel = (self.camera.position_d - orig_d).as_vec3();
+                let local_r = (model_surf_dist_d * 6.0).clamp(1_500.0, planet_r_d * 1.18) as f32;
+                self.sun.gpu_data_model(cam_rel, local_r)
             } else {
-                self.sun.gpu_data(
-                    self.camera.position,
-                    self.camera.forward(),
-                    self.camera.aspect_ratio,
-                )
+                let center_rel = (center_d - orig_d).as_vec3();
+                let grid_r = self
+                    .world_dims
+                    .as_ref()
+                    .map(|d| (d.size_x.max(d.size_y).max(d.size_z) * 16) as f64)
+                    .unwrap_or(0.0);
+                let scene_r = planet_r_d.max(grid_r) as f32;
+                self.sun.gpu_data_model(center_rel, scene_r)
             }
         } else {
             self.sun.gpu_data(
@@ -2138,14 +2549,13 @@ impl App {
         let (palette_id, impact_heat, impact_dt, tint_color) = if self.live_mode {
             (self.live_pattern.palette_id(), 0.0, 0.0, [0.85, 0.85, 0.85, 0.0])
         } else if self.model_mode {
+            let (center_d, scale_vox_d) = (model_center_d, model_scale_vox_d);
+            let center_rel = (center_d - orig_d).as_vec3();
+            let scale_vox = scale_vox_d as f32;
             match self.model_preset {
                 PolyModelPreset::CrateredMoon => {
-                    let (grid_center, scale_vox) = match (&self.mesh_voxelizer, &self.world_dims) {
-                        (Some(vox), Some(dims)) => vox.sandbox_grid_transform(dims),
-                        _ => (Vec3::ZERO, 64.0),
-                    };
                     sun_data.sun_color =
-                        [grid_center.x, grid_center.y, grid_center.z, scale_vox * 0.88];
+                        [center_rel.x, center_rel.y, center_rel.z, scale_vox * 0.88];
                     (5.0, 0.0, 0.0, [0.85, 0.85, 0.85, 0.0])
                 }
                 PolyModelPreset::MoonCollision => {
@@ -2160,33 +2570,31 @@ impl App {
                     } else {
                         0.0
                     };
-                    let (imp_pos, moon_a_pos, moon_b_pos, moon_b_r, scale_vox) =
-                        match (&self.mesh_voxelizer, &self.world_dims) {
-                            (Some(vox), Some(dims)) => {
-                                vox.collision_impact_world_pos(dims, self.animation_time)
-                            }
-                            _ => (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 12.8, 64.0),
+                    let (imp_pos, moon_a_pos, moon_b_pos, moon_b_r, s_vox) =
+                        match &self.mesh_voxelizer {
+                            Some(vox) => vox.collision_impact_world_pos_rel(
+                                self.animation_time,
+                                center_d,
+                                orig_d,
+                                scale_vox_d,
+                            ),
+                            None => (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 12.8, scale_vox),
                         };
-                    // Pass Moon A & Moon B exact world-space centers & radii so `fragment.glsl`
-                    // lights REAL 3D carved fissures & Moon B's ripped-open glowing molten core!
                     sun_data.sun_color =
-                        [moon_a_pos.x, moon_a_pos.y, moon_a_pos.z, scale_vox * 0.34];
+                        [moon_a_pos.x, moon_a_pos.y, moon_a_pos.z, s_vox * 0.34];
                     sun_data.extra_body =
                         [moon_b_pos.x, moon_b_pos.y, moon_b_pos.z, moon_b_r];
                     (
                         6.0,
                         heat,
                         dt,
-                        [imp_pos.x, imp_pos.y, imp_pos.z, scale_vox],
+                        [imp_pos.x, imp_pos.y, imp_pos.z, s_vox],
                     )
                 }
                 PolyModelPreset::MoonSandbox => {
-                    let (grid_center, scale_vox) = match (&self.mesh_voxelizer, &self.world_dims) {
-                        (Some(vox), Some(dims)) => vox.sandbox_grid_transform(dims),
-                        _ => (Vec3::ZERO, 64.0),
-                    };
                     let (imp_pos, moon_a_pos, moon_b_pos, moon_b_r, heat, dt, cum_wave) =
-                        self.moon_sandbox.world_render_params(grid_center, scale_vox);
+                        self.moon_sandbox
+                            .world_render_params_rel(center_d, orig_d, scale_vox_d);
                     let heat = if self.model_deform { heat } else { 0.0 };
                     sun_data.sun_direction[3] = cum_wave;
                     sun_data.sun_color =
@@ -2200,36 +2608,58 @@ impl App {
                         [imp_pos.x, imp_pos.y, imp_pos.z, scale_vox],
                     )
                 }
+                PolyModelPreset::LunarBombardment => {
+                    let (c_pos_r, c_heats, latest_pos, latest_r, latest_heat, latest_dt) =
+                        self.moon_bombard
+                            .render_glow_params_rel(center_d, orig_d, scale_vox_d);
+                    sun_data.sun_color = [
+                        center_rel.x,
+                        center_rel.y,
+                        center_rel.z,
+                        (scale_vox_d * MeteorBombardState::MOON_BASE_R as f64) as f32,
+                    ];
+                    sun_data.craters_pos_r = c_pos_r;
+                    sun_data.craters_heat = c_heats;
+                    (
+                        7.0,
+                        latest_heat,
+                        latest_dt,
+                        [latest_pos.x, latest_pos.y, latest_pos.z, latest_r * 2.2],
+                    )
+                }
                 PolyModelPreset::CustomObj => (4.0, 0.0, 0.0, [0.85, 0.85, 0.85, 0.0]),
             }
         } else {
             (0.0, 0.0, 0.0, [0.85, 0.85, 0.85, 0.0])
         };
 
+        let (camera_pos, camera_pos_lo) = self.camera.pos_rel_hi_lo(orig_d);
         let mvp_data = vs::MVP_Data {
             model: self.camera.model_matrix().to_cols_array_2d(),
-            view: self.camera.view_matrix().to_cols_array_2d(),
+            view: self.camera.view_matrix_rel(orig_d).to_cols_array_2d(),
             projection: self.camera.projection_matrix().to_cols_array_2d(),
-            camera_pos: [
-                self.camera.position.x,
-                self.camera.position.y,
-                self.camera.position.z,
-                0.0,
-            ],
+            camera_pos,
             tint_color,
             clip_params: [-1.0, impact_heat, impact_dt, palette_id],
+            camera_pos_lo,
         };
 
         self.bench.begin_phase();
         let active_cascades = if self.model_mode { 1 } else { 3 };
+        let mdi_ref = if self.model_mode {
+            self.last_mdi.as_ref()
+        } else {
+            None
+        };
         let shadow_future: Box<dyn GpuFuture> = if self.shadows_enabled {
-            shadow_system.render_shadow_map(
+            shadow_system.render_shadow_map_with_mdi(
                 sync::now(vulkan.device.clone()).boxed(),
                 world_buffers,
                 &sun_data,
                 vulkan.renderer.static_buffers.vertex_buffer.clone(),
                 vulkan.renderer.static_buffers.index_buffer.clone(),
                 active_cascades,
+                mdi_ref,
             )
         } else {
             sync::now(vulkan.device.clone()).boxed()
@@ -2239,7 +2669,7 @@ impl App {
         self.bench.begin_phase();
         let future = shadow_future.join(acquire_future).boxed();
 
-        let after_render = vulkan.renderer.render(
+        let after_render = vulkan.renderer.render_with_mdi(
             future,
             vulkan.swapchain_images[image_index as usize].clone(),
             vulkan.depth_buffer.clone(),
@@ -2248,6 +2678,8 @@ impl App {
             &self.world_info,
             &sun_data,
             shadow_system,
+            mdi_ref,
+            orig_d,
         );
         self.bench.end_phase_render();
 
@@ -2291,6 +2723,9 @@ impl App {
                 let vox_str = BenchmarkSystem::format_voxel_count(self.cached_solid_voxels);
                 let act_ch = self.cached_active_chunks as usize;
                 let tot_ch = dims.total_chunks();
+                let act_ch_str = BenchmarkSystem::format_voxel_count(act_ch as u64);
+                let tot_ch_str = BenchmarkSystem::format_voxel_count(tot_ch as u64);
+                let quads_str = BenchmarkSystem::format_voxel_count(wb.total_quads as u64);
                 let title = if self.live_mode {
                     let mesh_str = if let Some((ms, cps, _, _)) = self.bench.pure_mesh_stats() {
                         format!(
@@ -2302,15 +2737,15 @@ impl App {
                         "Mesh:-".to_string()
                     };
                     format!(
-                        "LIVE [{}] {} FPS | Voxels:{} | Ch:{}/{} | {} | Morph:{:.2}ms | {:.2}M quads | {} [Tab:Switch +/-:Size 7:Space]",
+                        "LIVE [{}] {} FPS | Voxels:{} | Ch:{}/{} | {} | Morph:{:.2}ms | {} quads | {}",
                         self.current_mesher_id(),
                         self.bench.current_fps(),
                         vox_str,
-                        act_ch,
-                        tot_ch,
+                        act_ch_str,
+                        tot_ch_str,
                         mesh_str,
                         self.last_morph_ms,
-                        wb.total_quads as f64 / 1_000_000.0,
+                        quads_str,
                         self.live_pattern.name(),
                     )
                 } else if self.model_mode {
@@ -2319,32 +2754,116 @@ impl App {
                     } else {
                         "Mesh:-".to_string()
                     };
-                    let (mname, tris) = self
+                    let mname = self
                         .mesh_voxelizer
                         .as_ref()
-                        .map(|v| (v.mesh_name(), v.tri_count()))
-                        .unwrap_or(("Model", 0));
-                    let hint = if self.model_preset == PolyModelPreset::MoonSandbox {
-                        "[LMB:Drag/Fling Moons RMB:Look R:Reset +/-:Scale 1-3:Space]"
+                        .map(|v| v.mesh_name())
+                        .unwrap_or("Model");
+                    let (_, scale_vox_d) = self.active_model_center_and_scale_d();
+                    let diam_str = match self.model_preset {
+                        PolyModelPreset::CrateredMoon => {
+                            let d = scale_vox_d * 0.88 * 2.0;
+                            format!(" | Ø{}v", BenchmarkSystem::format_voxel_count_f64(d))
+                        }
+                        PolyModelPreset::LunarBombardment => {
+                            let d = scale_vox_d * 0.88 * 2.0;
+                            format!(
+                                " | Ø{}v | Hits:{}",
+                                BenchmarkSystem::format_voxel_count_f64(d),
+                                self.moon_bombard.total_impacts,
+                            )
+                        }
+                        PolyModelPreset::MoonCollision => {
+                            let da = scale_vox_d * 0.34 * 2.0;
+                            let db = scale_vox_d * 0.20 * 2.0;
+                            format!(
+                                " | Ø{}/{}v",
+                                BenchmarkSystem::format_voxel_count_f64(da),
+                                BenchmarkSystem::format_voxel_count_f64(db),
+                            )
+                        }
+                        PolyModelPreset::MoonSandbox => {
+                            let da = scale_vox_d * 0.34 * 2.0;
+                            let db = scale_vox_d * 0.20 * self.moon_sandbox.scale_b as f64 * 2.0;
+                            format!(
+                                " | Ø{}/{}v",
+                                BenchmarkSystem::format_voxel_count_f64(da),
+                                BenchmarkSystem::format_voxel_count_f64(db),
+                            )
+                        }
+                        PolyModelPreset::CustomObj => String::new(),
+                    };
+                    let scale_str = if self.model_scale >= 1_000.0 {
+                        format!("{}x", BenchmarkSystem::format_voxel_count_f64(self.model_scale))
                     } else {
-                        "[Tab:Mesher 1-3:Space +/-:Scale [/]:Res T:Lens X:Deform H:Solid/Shell]"
+                        format!("{:.2}x", self.model_scale)
+                    };
+                    let mut flags: Vec<&str> = Vec::with_capacity(4);
+                    if self.model_deform {
+                        flags.push("Deform");
+                    }
+                    if self.is_sparse_model_active() && self.model_lod {
+                        flags.push("LOD");
+                    }
+                    if !self.model_spin_enabled {
+                        flags.push("NoSpin");
+                    }
+                    if self.model_paused {
+                        flags.push("Paused");
+                    }
+                    let flags_str = if flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | {}", flags.join("+"))
+                    };
+                    let sphere_vol = |r: f64| -> f64 { (4.0 / 3.0) * std::f64::consts::PI * r * r * r };
+                    let pot_voxels_opt: Option<f64> = match self.model_preset {
+                        PolyModelPreset::CrateredMoon => Some(sphere_vol(scale_vox_d * 0.88)),
+                        PolyModelPreset::LunarBombardment => {
+                            let mut v = sphere_vol(scale_vox_d * 0.88);
+                            for b in &self.moon_bombard.bodies {
+                                if b.active {
+                                    v += sphere_vol(b.radius_vox as f64);
+                                }
+                            }
+                            Some(v)
+                        }
+                        PolyModelPreset::MoonCollision => Some(
+                            sphere_vol(scale_vox_d * 0.34)
+                                + sphere_vol(scale_vox_d * 0.20),
+                        ),
+                        PolyModelPreset::MoonSandbox => Some(
+                            sphere_vol(scale_vox_d * 0.34)
+                                + sphere_vol(scale_vox_d * 0.20 * self.moon_sandbox.scale_b as f64),
+                        ),
+                        PolyModelPreset::CustomObj => None,
+                    };
+                    let vox_display = match pot_voxels_opt {
+                        Some(pot) => format!(
+                            "{} (Full:{})",
+                            vox_str,
+                            BenchmarkSystem::format_voxel_count_f64(pot)
+                        ),
+                        None => vox_str.clone(),
+                    };
+                    let ch_display = if self.is_floating_lod_active() {
+                        format!("{} (L{}..{})", act_ch_str, self.last_base_lod, self.last_base_lod + 15)
+                    } else {
+                        format!("{}/{}", act_ch_str, tot_ch_str)
                     };
                     format!(
-                        "MODEL [{}] {} FPS | Voxels:{} | Ch:{}/{} | {} | Vox:{:.2}ms | {} ({} tris, {:.2}x) | {}{} | {} quads {}",
+                        "MODEL [{}] {} FPS | Voxels:{} | Ch:{}{} | {} | Vox:{:.2}ms | {} ({}){} | {} quads",
                         self.current_mesher_id(),
                         self.bench.current_fps(),
-                        vox_str,
-                        act_ch,
-                        tot_ch,
+                        vox_display,
+                        ch_display,
+                        diam_str,
                         mesh_str,
                         self.last_voxelize_ms,
                         mname,
-                        tris,
-                        self.model_scale,
-                        if self.model_solid { "Solid" } else { "Shell" },
-                        if self.model_deform { "+Deform" } else { "" },
-                        wb.total_quads,
-                        hint,
+                        scale_str,
+                        flags_str,
+                        quads_str,
                     )
                 } else {
                     self.bench.title_string(
@@ -2438,18 +2957,15 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x, position.y);
                 if self.is_moon_sandbox() && self.moon_sandbox.grabbed.is_some() {
-                    if let (Some((ro, rd)), Some(vox), Some(dims)) = (
-                        self.cursor_world_ray(),
-                        &self.mesh_voxelizer,
-                        &self.world_dims,
-                    ) {
-                        let (grid_center, scale_vox) = vox.sandbox_grid_transform(dims);
+                    if let Some((_, rd)) = self.cursor_world_ray() {
+                        let (center_d, scale_vox_d) = self.active_model_center_and_scale_d();
+                        let ro_m = ((self.camera.position_d - center_d) / scale_vox_d).as_vec3();
                         self.moon_sandbox.update_drag_ray(
-                            ro,
+                            ro_m,
                             rd,
                             self.camera.forward(),
-                            grid_center,
-                            scale_vox,
+                            Vec3::ZERO,
+                            1.0,
                         );
                     }
                 }
@@ -2459,23 +2975,38 @@ impl ApplicationHandler for App {
                 if self.is_moon_sandbox() {
                     match (button, state) {
                         (MouseButton::Left, ElementState::Pressed) => {
-                            if let (Some((ro, rd)), Some(vox), Some(dims)) = (
-                                self.cursor_world_ray(),
-                                &self.mesh_voxelizer,
-                                &self.world_dims,
-                            ) {
-                                let (grid_center, scale_vox) = vox.sandbox_grid_transform(dims);
+                            if let Some((_, rd)) = self.cursor_world_ray() {
+                                let (center_d, scale_vox_d) = self.active_model_center_and_scale_d();
+                                let ro_m = ((self.camera.position_d - center_d) / scale_vox_d).as_vec3();
                                 self.moon_sandbox.try_grab(
-                                    ro,
+                                    ro_m,
                                     rd,
                                     self.camera.forward(),
-                                    grid_center,
-                                    scale_vox,
+                                    Vec3::ZERO,
+                                    1.0,
                                 );
                             }
                         }
                         (MouseButton::Left, ElementState::Released) => {
                             self.moon_sandbox.release_grab();
+                        }
+                        (MouseButton::Right, ElementState::Pressed) => {
+                            self.rmb_looking = true;
+                            self.capture_cursor();
+                        }
+                        (MouseButton::Right, ElementState::Released) => {
+                            self.rmb_looking = false;
+                            self.release_cursor();
+                        }
+                        _ => {}
+                    }
+                } else if self.is_moon_bombardment() {
+                    match (button, state) {
+                        (MouseButton::Left, ElementState::Pressed) => {
+                            self.fire_bombard_meteor(1);
+                        }
+                        (MouseButton::Middle, ElementState::Pressed) => {
+                            self.fire_bombard_meteor(5);
                         }
                         (MouseButton::Right, ElementState::Pressed) => {
                             self.rmb_looking = true;
@@ -2521,51 +3052,76 @@ impl ApplicationHandler for App {
                     self.bench.begin_phase();
                     if !self.model_paused {
                         self.animation_time += delta_time;
+                        if self.model_spin_enabled {
+                            self.model_rot_time += delta_time;
+                        }
                         if self.model_preset == PolyModelPreset::MoonSandbox {
+                            self.moon_sandbox.spin_enabled = self.model_spin_enabled;
                             if self.moon_sandbox.grabbed.is_some() {
-                                if let (Some((ro, rd)), Some(vox), Some(dims)) = (
-                                    self.cursor_world_ray(),
-                                    &self.mesh_voxelizer,
-                                    &self.world_dims,
-                                ) {
-                                    let (grid_center, scale_vox) =
-                                        vox.sandbox_grid_transform(dims);
+                                if let Some((_, rd)) = self.cursor_world_ray() {
+                                    let (center_d, scale_vox_d) =
+                                        self.active_model_center_and_scale_d();
+                                    let ro_m = ((self.camera.position_d - center_d) / scale_vox_d)
+                                        .as_vec3();
                                     self.moon_sandbox.update_drag_ray(
-                                        ro,
+                                        ro_m,
                                         rd,
                                         self.camera.forward(),
-                                        grid_center,
-                                        scale_vox,
+                                        Vec3::ZERO,
+                                        1.0,
                                     );
                                 }
                             }
                             self.moon_sandbox.step(delta_time);
+                        } else if self.model_preset == PolyModelPreset::LunarBombardment {
+                            self.moon_bombard.spin_enabled = self.model_spin_enabled;
+                            let (_, scale_vox_d) = self.active_model_center_and_scale_d();
+                            self.moon_bombard.step(delta_time, scale_vox_d as f32);
                         }
                     }
                     let time = self.animation_time;
+                    let rot_time = self.model_rot_time;
                     let solid = self.model_solid;
                     let deform = self.model_deform;
                     let floor = self.model_floor;
                     let is_sandbox = self.model_preset == PolyModelPreset::MoonSandbox;
+                    let is_bombard = self.model_preset == PolyModelPreset::LunarBombardment;
                     let sandbox_gpu = if is_sandbox {
                         Some(self.moon_sandbox.to_gpu())
                     } else {
                         None
+                    };
+                    let bombard_gpu = if is_bombard {
+                        Some(self.moon_bombard.to_gpu())
+                    } else {
+                        None
+                    };
+                    let lod_cfg = self.active_lod_config();
+                    let label = if self.model_lod {
+                        "Warp-Greedy (Sparse+LOD)"
+                    } else {
+                        "Warp-Greedy (Sparse)"
                     };
                     if let (Some(sparse), Some(vox), Some(dims)) = (
                         &mut self.sparse_voxel,
                         &mut self.mesh_voxelizer,
                         &self.world_dims,
                     ) {
+                        vox.set_rotation_time(Some(rot_time));
                         if let Some(ref sb) = sandbox_gpu {
                             vox.set_sandbox_data(sb);
                         }
-                        let res = sparse.voxelize_and_mesh(vox, dims, time, solid, deform);
+                        if let Some((ref bg, nb)) = bombard_gpu {
+                            vox.set_bombard_data(bg, nb);
+                        }
+                        let res = sparse.voxelize_and_mesh_lod(vox, dims, time, solid, deform, lod_cfg);
+                        self.last_floating_origin_d = res.floating_origin_d;
+                        self.last_base_lod = res.base_lod;
                         self.last_voxelize_ms = res.vox_time.as_secs_f64() * 1000.0;
                         self.cached_solid_voxels = res.solid_voxels;
                         self.cached_active_chunks = res.active_chunks;
                         self.bench.record_mesh_only(
-                            "Warp-Greedy (Sparse)",
+                            label,
                             res.mesh_time,
                             (res.active_chunks as usize).max(1),
                             res.buffers.total_quads,
@@ -2577,6 +3133,7 @@ impl ApplicationHandler for App {
                         &self.world_dims,
                         &mut self.active_mesher,
                     ) {
+                        vox.set_rotation_time(Some(rot_time));
                         if let Some(ref sb) = sandbox_gpu {
                             vox.set_sandbox_data(sb);
                         }

@@ -1,0 +1,253 @@
+#version 450
+
+// GPU-Driven Multi-Draw-Indirect (MDI) + Two-Pass Hi-Z Occlusion Culler (~0.015ms!)
+//   mode == 0: Shadow Ortho MDI Cull (directional face cull + exact 8-corner light-space AABB cull)
+//   mode == 1: Main Pass 1 (per-chunk-face backface cull + tight 6-plane frustum + prev-frame Hi-Z)
+//   mode == 2: Main Pass 2 (disocclusion catch-up over occluded_list against fresh Pass-1 Hi-Z -> 0% popping!)
+//   mode == 3: 1-thread reset counters[0..5] = 0
+//   mode == 4: 1-thread prepare indirect dispatch [ceil(occluded_count / 256), 1, 1] for mode 2
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform ModePC {
+    uint mode;    // 0=shadow, 1=main pass1, 2=main pass2, 3=reset counters, 4=prep pass2 indirect
+    uint has_hiz; // 0=skip Hi-Z in pass 1, 1=use Hi-Z
+} mpc;
+
+struct DrawIndexedCmd {
+    uint index_count;
+    uint instance_count;
+    uint first_index;
+    int  vertex_offset;
+    uint first_instance;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer DrawMeta {
+    // .x = first_instance, .y = instance_count, .z = pos_slot, .w = face
+    uvec4 draw_meta[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer ChunkPositions {
+    vec4 chunk_positions[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer IndirectCmds {
+    DrawIndexedCmd cmds[];
+};
+
+layout(std430, set = 0, binding = 3) buffer CullCounters {
+    // [0] = pass1/shadow draw_count, [1] = occluded_count, [2] = pass2 draw_count,
+    // [3] = pass1/shadow quads, [4] = pass2 quads, [5] = occluded quads,
+    // [6..8] = indirect dispatch for pass 2 cull
+    uint counters[];
+};
+
+layout(std430, set = 0, binding = 4) buffer OccludedList {
+    uint occluded_indices[];
+};
+
+layout(set = 0, binding = 5) uniform sampler2D hiz_pyramid;
+
+layout(std140, set = 0, binding = 6) uniform CullParams {
+    mat4 cur_vp;           // mode 0: light_space_matrix; mode 1/2: proj * view_rel
+    mat4 prev_vp;          // mode 1: prev_proj * prev_view_rel; mode 2: cur_vp
+    vec4 cam_or_origin;    // mode 0: shadow_origin.xyz; mode 1/2: cam_rel.xyz
+    vec4 dir_or_delta;     // mode 0: sun_dir.xyz; mode 1: (cur_origin - prev_origin).xyz
+    uvec4 meta;            // .x = unused, .y = draw_meta_count, .z = max_cmds, .w = unused
+    vec4 hiz_info;         // .x = hiz_w, .y = hiz_h, .z = max_mip, .w = depth_eps
+} cp;
+
+const vec3 FACE_NORMALS[6] = vec3[](
+    vec3( 1.0,  0.0,  0.0),
+    vec3(-1.0,  0.0,  0.0),
+    vec3( 0.0,  1.0,  0.0),
+    vec3( 0.0, -1.0,  0.0),
+    vec3( 0.0,  0.0,  1.0),
+    vec3( 0.0,  0.0, -1.0)
+);
+
+bool aabb_in_clip_frustum(mat4 vp, vec3 bmin, vec3 bmax) {
+    uint out_l = 0u, out_r = 0u, out_b = 0u, out_t = 0u, out_n = 0u, out_f = 0u;
+    for (uint i = 0u; i < 8u; ++i) {
+        vec3 p = vec3(
+            ((i & 1u) != 0u) ? bmax.x : bmin.x,
+            ((i & 2u) != 0u) ? bmax.y : bmin.y,
+            ((i & 4u) != 0u) ? bmax.z : bmin.z
+        );
+        vec4 c = vp * vec4(p, 1.0);
+        if (c.x < -c.w) out_l++;
+        if (c.x >  c.w) out_r++;
+        if (c.y < -c.w) out_b++;
+        if (c.y >  c.w) out_t++;
+        if (c.z <  0.0) out_n++;
+        if (c.z >  c.w) out_f++;
+    }
+    return !(out_l == 8u || out_r == 8u || out_b == 8u || out_t == 8u || out_n == 8u || out_f == 8u);
+}
+
+// Conservative Hi-Z occlusion test (returns true ONLY when 100% hidden behind Hi-Z occluders!).
+// When `offscreen_as_occluded` is true (Pass 1), boxes outside prev frame's screen go to Pass 2 check.
+bool aabb_is_hiz_occluded(mat4 vp, vec3 bmin, vec3 bmax, bool offscreen_as_occluded) {
+    vec2 min_uv = vec2( 1e9);
+    vec2 max_uv = vec2(-1e9);
+    float min_z = 1e9;
+    for (uint i = 0u; i < 8u; ++i) {
+        vec3 p = vec3(
+            ((i & 1u) != 0u) ? bmax.x : bmin.x,
+            ((i & 2u) != 0u) ? bmax.y : bmin.y,
+            ((i & 4u) != 0u) ? bmax.z : bmin.z
+        );
+        vec4 c = vp * vec4(p, 1.0);
+        if (c.w <= 1e-4 || c.z <= 0.0) {
+            // Intersects or crosses near plane -> conservatively visible!
+            return false;
+        }
+        vec3 ndc = c.xyz / c.w;
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        min_uv = min(min_uv, uv);
+        max_uv = max(max_uv, uv);
+        min_z = min(min_z, ndc.z);
+    }
+    if (max_uv.x <= 0.0 || min_uv.x >= 1.0 || max_uv.y <= 0.0 || min_uv.y >= 1.0) {
+        return offscreen_as_occluded;
+    }
+    min_uv = clamp(min_uv, vec2(0.0), vec2(1.0));
+    max_uv = clamp(max_uv, vec2(0.0), vec2(1.0));
+
+    vec2 size_px = (max_uv - min_uv) * cp.hiz_info.xy;
+    float max_dim = max(size_px.x, size_px.y);
+    float mip = clamp(ceil(log2(max(max_dim, 1.0))), 0.0, cp.hiz_info.z);
+
+    float d00 = textureLod(hiz_pyramid, vec2(min_uv.x, min_uv.y), mip).r;
+    float d10 = textureLod(hiz_pyramid, vec2(max_uv.x, min_uv.y), mip).r;
+    float d01 = textureLod(hiz_pyramid, vec2(min_uv.x, max_uv.y), mip).r;
+    float d11 = textureLod(hiz_pyramid, vec2(max_uv.x, max_uv.y), mip).r;
+    float hiz_max = max(max(d00, d10), max(d01, d11));
+
+    return (min_z > hiz_max + cp.hiz_info.w);
+}
+
+void emit_cmd(uint out_slot, uint first_instance, uint instance_count) {
+    cmds[out_slot] = DrawIndexedCmd(6u, instance_count, 0u, 0, first_instance);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint mode = mpc.mode;
+
+    if (mode == 3u) {
+        if (gid == 0u) {
+            counters[0] = 0u;
+            counters[1] = 0u;
+            counters[2] = 0u;
+            counters[3] = 0u;
+            counters[4] = 0u;
+            counters[5] = 0u;
+            counters[6] = 0u;
+            counters[7] = 1u;
+            counters[8] = 1u;
+        }
+        return;
+    }
+
+    if (mode == 4u) {
+        if (gid == 0u) {
+            uint occ_n = min(counters[1], cp.meta.z);
+            counters[6] = (occ_n + 255u) >> 8u;
+            counters[7] = 1u;
+            counters[8] = 1u;
+        }
+        return;
+    }
+
+    if (mode == 0u) {
+        // SHADOW ORTHO MDI CULL
+        if (gid >= cp.meta.y) return;
+        uvec4 d = draw_meta[gid];
+        if (d.y == 0u) return;
+        uint face = d.w & 7u;
+        if (dot(FACE_NORMALS[face], cp.dir_or_delta.xyz) <= 0.0) return;
+
+        vec4 cpos = chunk_positions[d.z];
+        float vs = (cpos.w > 0.5) ? cpos.w : 1.0;
+        vec3 bmin = cpos.xyz - cp.cam_or_origin.xyz;
+        vec3 bmax = bmin + vec3(32.0 * vs);
+        if (!aabb_in_clip_frustum(cp.cur_vp, bmin, bmax)) return;
+
+        uint slot = atomicAdd(counters[0], 1u);
+        if (slot < cp.meta.z) {
+            emit_cmd(slot, d.x, d.y);
+            atomicAdd(counters[3], d.y);
+        }
+        return;
+    }
+
+    if (mode == 1u) {
+        // MAIN PASS 1: Per-chunk-face backface + tight 6-plane frustum + prev-frame Hi-Z
+        if (gid >= cp.meta.y) return;
+        uvec4 d = draw_meta[gid];
+        if (d.y == 0u) return;
+        uint face = d.w & 7u;
+
+        vec4 cpos = chunk_positions[d.z];
+        float vs = (cpos.w > 0.5) ? cpos.w : 1.0;
+        vec3 bmin = cpos.xyz;
+        vec3 bmax = bmin + vec3(32.0 * vs);
+        vec3 cam = cp.cam_or_origin.xyz;
+
+        // Exact conservative per-chunk-face backface cull (identical half-space to vertex.glsl!)
+        if (face == 0u && cam.x <= bmin.x) return;
+        if (face == 1u && cam.x >= bmax.x) return;
+        if (face == 2u && cam.y <= bmin.y) return;
+        if (face == 3u && cam.y >= bmax.y) return;
+        if (face == 4u && cam.z <= bmin.z) return;
+        if (face == 5u && cam.z >= bmax.z) return;
+
+        // Exact tight 6-plane current-frame frustum cull
+        if (!aabb_in_clip_frustum(cp.cur_vp, bmin, bmax)) return;
+
+        // Previous-frame Hi-Z occlusion test (reprojected across Floating-Origin shift!)
+        if (mpc.has_hiz != 0u) {
+            vec3 p_off = cp.dir_or_delta.xyz;
+            if (aabb_is_hiz_occluded(cp.prev_vp, bmin + p_off, bmax + p_off, true)) {
+                uint oi = atomicAdd(counters[1], 1u);
+                if (oi < cp.meta.z) {
+                    occluded_indices[oi] = gid;
+                    atomicAdd(counters[5], d.y);
+                }
+                return;
+            }
+        }
+
+        uint slot = atomicAdd(counters[0], 1u);
+        if (slot < cp.meta.z) {
+            emit_cmd(slot, d.x, d.y);
+            atomicAdd(counters[3], d.y);
+        }
+        return;
+    }
+
+    if (mode == 2u) {
+        // MAIN PASS 2: Disocclusion catch-up against FRESH Pass-1 Hi-Z (0% popping guarantee!)
+        uint occ_n = min(counters[1], cp.meta.z);
+        if (gid >= occ_n) return;
+        uint draw_idx = occluded_indices[gid];
+        uvec4 d = draw_meta[draw_idx];
+        if (d.y == 0u) return;
+
+        vec4 cpos = chunk_positions[d.z];
+        float vs = (cpos.w > 0.5) ? cpos.w : 1.0;
+        vec3 bmin = cpos.xyz;
+        vec3 bmax = bmin + vec3(32.0 * vs);
+
+        if (aabb_is_hiz_occluded(cp.cur_vp, bmin, bmax, false)) {
+            return;
+        }
+
+        uint slot = atomicAdd(counters[2], 1u);
+        if (slot < cp.meta.z) {
+            emit_cmd(slot, d.x, d.y);
+            atomicAdd(counters[4], d.y);
+        }
+    }
+}

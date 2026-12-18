@@ -1,4 +1,7 @@
 
+vec3 g_deform_body_center = vec3(0.0);
+float g_deform_body_radius = 0.055;
+
 vec3 rot_x(vec3 v, float a) {
     float c = cos(a);
     float s = sin(a);
@@ -364,6 +367,8 @@ vec3 deform_vertex(GpuPolyVertex vert) {
                 st_rot = rot_z(rot_y(rot_x(base_att, tau_s * 0.85), tau_s * 0.55), tau_s * 0.65);
             }
 
+            g_deform_body_center = st_center;
+            g_deform_body_radius = 0.014;
             float exit_s = voxel_wall_fade(st_center, 0.012);
             if (exit_s <= 0.001) return vec3(0.0);
             return st_center + st_rot * exit_s;
@@ -446,8 +451,9 @@ vec3 deform_vertex(GpuPolyVertex vert) {
             float r2 = dot(to_a, to_a) + 0.22;
             vec3 grav_accel = to_a * (0.0085 / (r2 * sqrt(r2)));
             vec3 pos_d = lin_pos + 0.5 * grav_accel * min(dt_c * dt_c, 22.0);
-
             float rock_r = is_giant ? 0.095 : (is_fine ? 0.025 : 0.052);
+            g_deform_body_center = pos_d;
+            g_deform_body_radius = rock_r;
             float exit_s = voxel_wall_fade(pos_d, rock_r);
             if (exit_s <= 0.001) return vec3(0.0);
             return pos_d + rock * exit_s;
@@ -784,6 +790,8 @@ vec3 deform_vertex(GpuPolyVertex vert) {
             }
 
             // Exact voxel-grid boundary fade strictly from uniform `st_center` (never clips!)
+            g_deform_body_center = st_center;
+            g_deform_body_radius = 0.014;
             float exit_s = voxel_wall_fade(st_center, 0.012) * loop_in * loop_out;
             if (exit_s <= 0.001) {
                 return vec3(0.0);
@@ -852,6 +860,8 @@ vec3 deform_vertex(GpuPolyVertex vert) {
             // Exact rotation-aware voxel-grid wall fade: EVERY rock shrinks smoothly to zero BEFORE
             // a single voxel can ever touch any of the 6 chunk-volume walls (ZERO flat clipping!)
             float rock_r = is_giant ? 0.095 : (is_fine ? 0.025 : 0.052);
+            g_deform_body_center = pos_d;
+            g_deform_body_radius = rock_r;
             float exit_s = voxel_wall_fade(pos_d, rock_r);
             if (exit_s <= 0.001) {
                 return vec3(0.0);

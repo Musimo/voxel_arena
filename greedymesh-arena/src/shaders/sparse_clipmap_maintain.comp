@@ -1,0 +1,216 @@
+#version 450
+
+// Persistent Toroidal Clipmap Maintenance & GPU Free-Slot Ring Manager:
+//   stage 0: Evict out-of-window / fell-into-hole pool slots -> push to free_slots[],
+//            subtract exact slot_vox_count from 64-bit solid_voxels, and refresh
+//            chunk_positions[slot] for all surviving slots against the new Floating Origin!
+//   stage 1: Evict out-of-window / fell-into-hole SOLID_SENTINEL entries in solid_list[]
+//            and subtract 32768 voxels per evicted solid chunk.
+//   stage 2: 1-thread pre-delta setup (snapshot free_tail -> free_tail_snap, clear shell_count).
+//   stage 3: 1-thread post-delta finalize (clamp free_head <= free_tail_snap, reset greedy counters
+//            and write greedy indirect dispatches).
+//   stage 4: 1-thread prepare indirect dispatches for stage 0 (indirect[0..2]) & stage 1 (indirect[3..5]).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform MaintainPC {
+    uint stage;
+    uint max_pool_slots;
+    uint max_solid_slots;
+    uint lod_clear_mask;
+} pc;
+
+layout(std430, set = 0, binding = 0) buffer PageTable {
+    uint page_table[];
+};
+
+layout(std430, set = 0, binding = 1) buffer PoolCoords {
+    uvec4 pool_coords[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer ChunkPositions {
+    vec4 chunk_positions[];
+};
+
+layout(std430, set = 0, binding = 3) buffer SolidList {
+    uvec4 solid_list[];
+};
+
+layout(std430, set = 0, binding = 4) buffer SlotVoxCount {
+    uint slot_vox_count[];
+};
+
+layout(std430, set = 0, binding = 5) buffer FreeSlots {
+    uint free_slots[];
+};
+
+layout(std430, set = 0, binding = 6) buffer Counters {
+    // [0]=pool_hwm, [2]=solid_count, [4..5]=voxels64, [6]=active_chunks,
+    // [7]=solid_pos_count, [9]=pool_overflow, [10..15]=face_quads, [17]=solid_limit,
+    // [22]=lunar_shell_count, [200]=free_head, [201]=free_tail, [202]=free_tail_snap
+    uint counters[];
+};
+
+layout(std430, set = 0, binding = 7) buffer IndirectBuf {
+    uint indirect[];
+};
+
+layout(std140, set = 0, binding = 8) uniform DeltaData {
+    // xyz = old_min_c & 127, w = delta_flags
+    ivec4 old_min_mod[16];
+    // xyz = new_min_c - old_min_c, w = 0
+    ivec4 delta_c[16];
+    // Up to 64 disjoint dirty boxes (used by sparse_lunar_cull.comp, shared UBO layout!)
+    // .x = min_x | (min_y<<8) | (min_z<<16) | (lod<<24), .y = nx, .z = ny, .w = nz
+    uvec4 dirty_boxes[64];
+    // .x = delta_mode (0=full frustum, 1=full 360 persist, 2=toroidal delta), .y = box_count
+    uvec4 header;
+} dp;
+
+void sub_voxels_64(uint count) {
+    if (count == 0u) return;
+    uint prev = atomicAdd(counters[4], -count);
+    if (prev < count) {
+        atomicAdd(counters[5], 0xFFFFFFFFu);
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+
+    if (pc.stage == 4u) {
+        if (gid == 0u) {
+            uint pool_n = min(counters[0], pc.max_pool_slots);
+            uint solid_n = min(counters[2], pc.max_solid_slots);
+            indirect[0] = (pool_n + 255u) >> 8u;
+            indirect[1] = 1u;
+            indirect[2] = 1u;
+            indirect[3] = (solid_n + 255u) >> 8u;
+            indirect[4] = 1u;
+            indirect[5] = 1u;
+        }
+        return;
+    }
+
+    if (pc.stage == 2u) {
+        if (gid == 0u) {
+            counters[202] = counters[201]; // snapshot free_tail before fill pops
+            counters[22] = 0u;             // reset lunar shell list count
+        }
+        return;
+    }
+
+    if (pc.stage == 3u) {
+        if (gid == 0u) {
+            if (counters[200] > counters[202]) {
+                counters[200] = counters[202]; // clamp free_head overshoot back to free_tail_snap
+            }
+            // Reset per-frame greedy mesh outputs & setup greedy indirect dispatches
+            counters[3] = 0u;
+            counters[7] = 0u;
+            counters[10] = 0u;
+            counters[11] = 0u;
+            counters[12] = 0u;
+            counters[13] = 0u;
+            counters[14] = 0u;
+            counters[15] = 0u;
+
+            uint alloc_n = min(counters[0], pc.max_pool_slots);
+            uint solid_n = min(counters[2], pc.max_solid_slots);
+            if (counters[0] >= pc.max_pool_slots) {
+                counters[9] = 1u;
+            }
+            indirect[6]  = alloc_n;
+            indirect[7]  = 6u;
+            indirect[8]  = 1u;
+            counters[17] = solid_n;
+            indirect[9]  = (solid_n + 31u) >> 5u;
+            indirect[10] = 6u;
+            indirect[11] = 1u;
+        }
+        return;
+    }
+
+    int clip_dim = int(page_table[1]);
+    uint base_lod = page_table[3];
+
+    if (pc.stage == 0u) {
+        uint pool_n = min(counters[0], pc.max_pool_slots);
+        if (gid >= pool_n) return;
+
+        uvec4 meta = pool_coords[gid];
+        if (meta.w == 0xFFFFFFFFu || (meta.w & 1u) == 0u) return;
+
+        uint lod = (meta.w >> 8u) & 31u;
+        ivec3 tc = ivec3(meta.xyz);
+        ivec3 old_lc = (tc - dp.old_min_mod[lod].xyz) & 127;
+        ivec3 new_lc = old_lc - dp.delta_c[lod].xyz;
+
+        bool outside = any(lessThan(new_lc, ivec3(0))) || any(greaterThanEqual(new_lc, ivec3(clip_dim)));
+        bool in_hole = false;
+        if (!outside && lod > 0u) {
+            uint hh = 68u + lod * 4u;
+            ivec3 hole_min = ivec3(int(page_table[hh]), int(page_table[hh + 1u]), int(page_table[hh + 2u]));
+            ivec3 hole_max = hole_min + ivec3(clip_dim >> 1);
+            in_hole = all(greaterThanEqual(new_lc, hole_min)) && all(lessThan(new_lc, hole_max));
+        }
+        bool force_clear = ((pc.lod_clear_mask & (1u << lod)) != 0u);
+
+        uint hb = 4u + lod * 4u;
+        uint pt_base = page_table[hb + 3u];
+        if (outside || in_hole || force_clear) {
+            uint pt_idx = pt_base + (uint(tc.x) << 14u) + (uint(tc.y) << 7u) + uint(tc.z);
+            if (page_table[pt_idx] == gid) {
+                page_table[pt_idx] = 0xFFFFFFFFu;
+            }
+            pool_coords[gid].w = 0xFFFFFFFFu;
+            uint vc = slot_vox_count[gid];
+            slot_vox_count[gid] = 0u;
+            sub_voxels_64(vc);
+            atomicAdd(counters[6], 0xFFFFFFFFu);
+            uint t = atomicAdd(counters[201], 1u);
+            free_slots[t % pc.max_pool_slots] = gid;
+        } else {
+            // Refresh Floating-Origin relative world position (exact, zero drift!)
+            vec3 lod_orig_rel = uintBitsToFloat(uvec3(page_table[hb], page_table[hb + 1u], page_table[hb + 2u]));
+            float vox_step = exp2(float(base_lod + lod));
+            vec3 pos_rel = lod_orig_rel + vec3(new_lc) * (32.0 * vox_step);
+            chunk_positions[gid] = vec4(pos_rel, vox_step);
+        }
+        return;
+    }
+
+    if (pc.stage == 1u) {
+        uint solid_n = min(counters[2], pc.max_solid_slots);
+        if (gid >= solid_n) return;
+
+        uvec4 sc = solid_list[gid];
+        if (sc.w == 0xFFFFFFFFu || (sc.w & 1u) == 0u) return;
+
+        uint lod = (sc.w >> 8u) & 31u;
+        ivec3 tc = ivec3(sc.xyz);
+        ivec3 old_lc = (tc - dp.old_min_mod[lod].xyz) & 127;
+        ivec3 new_lc = old_lc - dp.delta_c[lod].xyz;
+
+        bool outside = any(lessThan(new_lc, ivec3(0))) || any(greaterThanEqual(new_lc, ivec3(clip_dim)));
+        bool in_hole = false;
+        if (!outside && lod > 0u) {
+            uint hh = 68u + lod * 4u;
+            ivec3 hole_min = ivec3(int(page_table[hh]), int(page_table[hh + 1u]), int(page_table[hh + 2u]));
+            ivec3 hole_max = hole_min + ivec3(clip_dim >> 1);
+            in_hole = all(greaterThanEqual(new_lc, hole_min)) && all(lessThan(new_lc, hole_max));
+        }
+        bool force_clear = ((pc.lod_clear_mask & (1u << lod)) != 0u);
+
+        if (outside || in_hole || force_clear) {
+            uint hb = 4u + lod * 4u;
+            uint pt_base = page_table[hb + 3u];
+            uint pt_idx = pt_base + (uint(tc.x) << 14u) + (uint(tc.y) << 7u) + uint(tc.z);
+            if (page_table[pt_idx] == 0xFFFFFFFEu) {
+                page_table[pt_idx] = 0xFFFFFFFFu;
+            }
+            solid_list[gid].w = 0xFFFFFFFFu;
+            sub_voxels_64(32768u);
+        }
+    }
+}

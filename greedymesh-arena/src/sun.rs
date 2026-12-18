@@ -3,9 +3,9 @@ use std::sync::Arc;
 use vulkano::{
     buffer::{Buffer, BufferCreateInfo, BufferUsage, Subbuffer},
     command_buffer::{
-        AutoCommandBufferBuilder, CommandBufferUsage, RenderPassBeginInfo, SubpassBeginInfo,
-        SubpassContents, allocator::StandardCommandBufferAllocator,
-        auto::PrimaryAutoCommandBuffer,
+        AutoCommandBufferBuilder, ClearColorImageInfo, CommandBufferUsage, CopyBufferInfo,
+        DrawIndexedIndirectCommand, RenderPassBeginInfo, SubpassBeginInfo, SubpassContents,
+        allocator::StandardCommandBufferAllocator, auto::PrimaryAutoCommandBuffer,
     },
     descriptor_set::{
         DescriptorSet, WriteDescriptorSet, allocator::StandardDescriptorSetAllocator,
@@ -20,8 +20,9 @@ use vulkano::{
     },
     memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator},
     pipeline::{
-        GraphicsPipeline, Pipeline, PipelineBindPoint, PipelineLayout,
+        ComputePipeline, GraphicsPipeline, Pipeline, PipelineBindPoint, PipelineLayout,
         PipelineShaderStageCreateInfo,
+        compute::ComputePipelineCreateInfo,
         graphics::{
             GraphicsPipelineCreateInfo,
             depth_stencil::{DepthState, DepthStencilState},
@@ -37,7 +38,8 @@ use vulkano::{
     sync::GpuFuture,
 };
 
-use crate::shaders::{blur_frag, blur_vert, shadow_fs, shadow_vs};
+use crate::shaders::{blur_frag, blur_vert, cull_mdi_hiz, shadow_fs, shadow_vs};
+use crate::sparse_voxel::SparseMdiData;
 use crate::types::{GpuWorldBuffers, QuadData, QuadVertex};
 
 pub const SHADOW_MAP_SIZE: u32 = 2048;
@@ -55,6 +57,12 @@ pub struct SunGpuData {
     pub shadow_strength: f32,
     pub sun_intensity: f32,
     pub extra_body: [f32; 4],
+    /// Origin subtracted BEFORE `light_space_matrices` to eliminate float32 shadow artifacts at 10M+ coords
+    pub shadow_origin: [f32; 4],
+    /// Mode 7 (`LunarBombardment`): up to 16 recent player craters (`xyz = world pos, w = radius vox`)
+    pub craters_pos_r: [[f32; 4]; 16],
+    /// Mode 7 (`LunarBombardment`): 16 crater incandescent heat levels packed into 4 vec4s
+    pub craters_heat: [[f32; 4]; 4],
 }
 
 pub struct Sun {
@@ -179,27 +187,28 @@ impl Sun {
             let yf = tan_hf * split;
             let xf = yf * aspect;
 
-            let corners_ws = [
-                camera_pos + right * (-xn) + up_v * (-yn) + fwd * prev_split,
-                camera_pos + right * ( xn) + up_v * (-yn) + fwd * prev_split,
-                camera_pos + right * (-xn) + up_v * ( yn) + fwd * prev_split,
-                camera_pos + right * ( xn) + up_v * ( yn) + fwd * prev_split,
-                camera_pos + right * (-xf) + up_v * (-yf) + fwd * split,
-                camera_pos + right * ( xf) + up_v * (-yf) + fwd * split,
-                camera_pos + right * (-xf) + up_v * ( yf) + fwd * split,
-                camera_pos + right * ( xf) + up_v * ( yf) + fwd * split,
+            // Camera-relative cascade corners (eliminates float32 cancellation at large world coords!)
+            let corners_rel = [
+                right * (-xn) + up_v * (-yn) + fwd * prev_split,
+                right * ( xn) + up_v * (-yn) + fwd * prev_split,
+                right * (-xn) + up_v * ( yn) + fwd * prev_split,
+                right * ( xn) + up_v * ( yn) + fwd * prev_split,
+                right * (-xf) + up_v * (-yf) + fwd * split,
+                right * ( xf) + up_v * (-yf) + fwd * split,
+                right * (-xf) + up_v * ( yf) + fwd * split,
+                right * ( xf) + up_v * ( yf) + fwd * split,
             ];
 
-            let center = corners_ws.iter().sum::<Vec3>() / 8.0;
+            let center = corners_rel.iter().sum::<Vec3>() / 8.0;
 
             // Bounding sphere radius — rotation-invariant, устраняет swimming
-            let radius = corners_ws.iter()
+            let radius = corners_rel.iter()
                 .map(|c| (*c - center).length())
                 .fold(0.0f32, f32::max);
 
             let light_dist = (split * 2.0).max(self.shadow_radius * 2.0);
             let light_pos = center + sun_dir * light_dist;
-            let light_view = Mat4::look_at_rh(light_pos, center, up);
+            let light_view = Mat4::look_to_rh(light_pos, -sun_dir, up);
 
             // Project center into light space for centering
             let ls_center = light_view * Vec4::new(center.x, center.y, center.z, 1.0);
@@ -207,7 +216,7 @@ impl Sun {
             // Z-range still from actual corners (depth precision)
             let mut min_ls_z = f32::MAX;
             let mut max_ls_z = f32::MIN;
-            for cw in &corners_ws {
+            for cw in &corners_rel {
                 let lz = (light_view * Vec4::new(cw.x, cw.y, cw.z, 1.0)).z;
                 min_ls_z = min_ls_z.min(lz);
                 max_ls_z = max_ls_z.max(lz);
@@ -219,20 +228,11 @@ impl Sun {
 
             let hs = radius + border;
 
-            let mut ortho = Mat4::orthographic_rh(
+            let ortho = Mat4::orthographic_rh(
                 ls_center.x - hs, ls_center.x + hs,
                 ls_center.y - hs, ls_center.y + hs,
                 near_ls, far_ls,
             );
-
-            let light_mvp = ortho * light_view;
-            let origin = light_mvp * Vec4::new(0.0, 0.0, 0.0, 1.0);
-            let texel_x = origin.x / origin.w * sm * 0.5;
-            let texel_y = origin.y / origin.w * sm * 0.5;
-            let fract_x = texel_x - texel_x.floor();
-            let fract_y = texel_y - texel_y.floor();
-            ortho.w_axis.x -= fract_x * 2.0 / sm;
-            ortho.w_axis.y -= fract_y * 2.0 / sm;
 
             matrices[i] = ortho * light_view;
             prev_split = split;
@@ -248,36 +248,27 @@ impl Sun {
             shadow_strength: self.shadow_strength,
             sun_intensity: self.elevation.sin().max(0.05),
             extra_body: [0.0; 4],
+            shadow_origin: [camera_pos.x, camera_pos.y, camera_pos.z, 0.0],
+            craters_pos_r: [[0.0; 4]; 16],
+            craters_heat: [[0.0; 4]; 4],
         };
         self.cached_data = Some(data);
         data
     }
 
     /// Tight single-cascade orthographic shadow frustum fitted directly around a 3D model volume.
-    /// Gives 3x fewer shadow draw calls + 5-10x sharper shadows at any scale (1x..54x) with zero far-clipping!
+    /// Built around `Vec3::ZERO` (with `shadow_origin = center`) -> ZERO f32 cancellation even at 32M+ coords!
     pub fn gpu_data_model(&self, center: Vec3, radius: f32) -> SunGpuData {
         let sun_dir = self.direction();
         let up = if sun_dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
         let hs = (radius * 1.18).max(32.0);
         let light_dist = hs * 2.5;
-        let light_pos = center + sun_dir * light_dist;
-        let light_view = Mat4::look_at_rh(light_pos, center, up);
-        let ls_center = light_view * Vec4::new(center.x, center.y, center.z, 1.0);
-        let near_ls = 0.1f32;
+        let light_view = Mat4::look_to_rh(sun_dir * light_dist, -sun_dir, up);
+        let near_ls = (hs * 0.05).max(0.1);
         let far_ls = (hs * 5.0).max(near_ls + 10.0);
 
         let sm = SHADOW_MAP_SIZE as f32;
-        let mut ortho = Mat4::orthographic_rh(
-            ls_center.x - hs, ls_center.x + hs,
-            ls_center.y - hs, ls_center.y + hs,
-            near_ls, far_ls,
-        );
-        let light_mvp = ortho * light_view;
-        let origin = light_mvp * Vec4::new(0.0, 0.0, 0.0, 1.0);
-        let texel_x = origin.x / origin.w * sm * 0.5;
-        let texel_y = origin.y / origin.w * sm * 0.5;
-        ortho.w_axis.x -= (texel_x - texel_x.floor()) * 2.0 / sm;
-        ortho.w_axis.y -= (texel_y - texel_y.floor()) * 2.0 / sm;
+        let ortho = Mat4::orthographic_rh(-hs, hs, -hs, hs, near_ls, far_ls);
 
         let mat = (ortho * light_view).to_cols_array_2d();
         SunGpuData {
@@ -285,12 +276,15 @@ impl Sun {
             sun_direction: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
             sun_color: [1.0, 0.95, 0.85, 1.0],
             // Single cascade covers the entire model volume -> 0 cascade blending overhead in fragment.glsl!
-            cascade_splits: [1.0e9, 1.0e9, 1.0e9, 1.0e9],
+            cascade_splits: [1.0e30, 1.0e30, 1.0e30, 1.0e30],
             shadow_map_size: sm,
             shadow_bias: self.shadow_bias,
             shadow_strength: self.shadow_strength,
             sun_intensity: self.elevation.sin().max(0.05),
             extra_body: [0.0; 4],
+            shadow_origin: [center.x, center.y, center.z, 0.0],
+            craters_pos_r: [[0.0; 4]; 16],
+            craters_heat: [[0.0; 4]; 4],
         }
     }
 }
@@ -326,6 +320,17 @@ pub struct ShadowMapSystem {
     descriptor_set_layout: Arc<vulkano::descriptor_set::layout::DescriptorSetLayout>,
     cached_descriptor_set: Option<DescriptorSet>,
     initialized_all_cascades: bool,
+
+    // GPU-Driven Shadow Ortho MDI Culler (Item 2)
+    mdi_supported: bool,
+    cull_pipeline: Arc<ComputePipeline>,
+    shadow_cmds_buf: Subbuffer<[DrawIndexedIndirectCommand]>,
+    shadow_cull_counters: Subbuffer<[u32]>,
+    shadow_cull_counters_rb: Subbuffer<[u32]>,
+    shadow_dummy_occ: Subbuffer<[u32]>,
+    shadow_dummy_hiz: Arc<ImageView>,
+    shadow_hiz_sampler: Arc<Sampler>,
+    shadow_cull_params: [Subbuffer<cull_mdi_hiz::CullParams>; 3],
 }
 
 impl ShadowMapSystem {
@@ -511,6 +516,151 @@ impl ShadowMapSystem {
 
         let descriptor_set_layout = shadow_pipeline_layout.set_layouts().first().unwrap().clone();
 
+        // GPU-Driven Shadow Ortho MDI Culling resources
+        let mdi_supported = device.enabled_features().multi_draw_indirect
+            && device.enabled_features().draw_indirect_count;
+        let cull_pipeline = {
+            let shader = cull_mdi_hiz::load(device.clone()).expect("Failed to load cull_mdi_hiz");
+            let entry = shader.entry_point("main").unwrap();
+            let stage = PipelineShaderStageCreateInfo::new(entry);
+            let layout = PipelineLayout::new(
+                device.clone(),
+                PipelineDescriptorSetLayoutCreateInfo::from_stages([&stage])
+                    .into_pipeline_layout_create_info(device.clone())
+                    .unwrap(),
+            )
+            .unwrap();
+            ComputePipeline::new(
+                device.clone(),
+                None,
+                ComputePipelineCreateInfo::stage_layout(stage, layout),
+            )
+            .unwrap()
+        };
+        let shadow_cmds_buf = Buffer::new_slice::<DrawIndexedIndirectCommand>(
+            memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::STORAGE_BUFFER | BufferUsage::INDIRECT_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                ..Default::default()
+            },
+            65_536,
+        )
+        .expect("Failed to allocate shadow_cmds_buf");
+        let shadow_cull_counters = Buffer::new_slice::<u32>(
+            memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::STORAGE_BUFFER
+                    | BufferUsage::INDIRECT_BUFFER
+                    | BufferUsage::TRANSFER_SRC,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                ..Default::default()
+            },
+            16,
+        )
+        .expect("Failed to allocate shadow_cull_counters");
+        let shadow_cull_counters_rb = Buffer::from_iter(
+            memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::TRANSFER_DST,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                    | MemoryTypeFilter::HOST_RANDOM_ACCESS,
+                ..Default::default()
+            },
+            [0u32; 16],
+        )
+        .expect("Failed to allocate shadow_cull_counters_rb");
+        let shadow_dummy_occ = Buffer::new_slice::<u32>(
+            memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::STORAGE_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                ..Default::default()
+            },
+            1,
+        )
+        .expect("Failed to allocate shadow_dummy_occ");
+        let shadow_dummy_hiz_img = Image::new(
+            memory_allocator.clone(),
+            ImageCreateInfo {
+                image_type: ImageType::Dim2d,
+                format: Format::R32_SFLOAT,
+                extent: [1, 1, 1],
+                usage: ImageUsage::SAMPLED | ImageUsage::TRANSFER_DST,
+                ..Default::default()
+            },
+            AllocationCreateInfo::default(),
+        )
+        .expect("Failed to allocate shadow_dummy_hiz");
+        {
+            let mut b = AutoCommandBufferBuilder::primary(
+                command_buffer_allocator.clone(),
+                queue.queue_family_index(),
+                CommandBufferUsage::OneTimeSubmit,
+            )
+            .unwrap();
+            b.clear_color_image(ClearColorImageInfo {
+                clear_value: [1.0f32, 0.0, 0.0, 0.0].into(),
+                ..ClearColorImageInfo::image(shadow_dummy_hiz_img.clone())
+            })
+            .unwrap();
+            vulkano::sync::now(device.clone())
+                .then_execute(queue.clone(), b.build().unwrap())
+                .unwrap()
+                .then_signal_fence_and_flush()
+                .unwrap()
+                .wait(None)
+                .unwrap();
+        }
+        let shadow_dummy_hiz = ImageView::new_default(shadow_dummy_hiz_img).unwrap();
+        let shadow_hiz_sampler = Sampler::new(
+            device.clone(),
+            SamplerCreateInfo {
+                mag_filter: Filter::Nearest,
+                min_filter: Filter::Nearest,
+                mipmap_mode: SamplerMipmapMode::Nearest,
+                address_mode: [SamplerAddressMode::ClampToEdge; 3],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let make_cull_ubo = || {
+            Buffer::from_data(
+                memory_allocator.clone(),
+                BufferCreateInfo {
+                    usage: BufferUsage::UNIFORM_BUFFER,
+                    ..Default::default()
+                },
+                AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                        | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                    ..Default::default()
+                },
+                cull_mdi_hiz::CullParams {
+                    cur_vp: Mat4::IDENTITY.to_cols_array_2d(),
+                    prev_vp: Mat4::IDENTITY.to_cols_array_2d(),
+                    cam_or_origin: [0.0; 4],
+                    dir_or_delta: [0.0; 4],
+                    meta: [0; 4],
+                    hiz_info: [1.0, 1.0, 0.0, 0.0],
+                },
+            )
+            .expect("Failed to allocate shadow_cull_params")
+        };
+        let shadow_cull_params = [make_cull_ubo(), make_cull_ubo(), make_cull_ubo()];
+
         println!(
             " VSM CSM: {}×{} × {} cascades ({:.1} MB total)",
             SHADOW_MAP_SIZE,
@@ -545,6 +695,15 @@ impl ShadowMapSystem {
             descriptor_set_layout,
             cached_descriptor_set: None,
             initialized_all_cascades: false,
+            mdi_supported,
+            cull_pipeline,
+            shadow_cmds_buf,
+            shadow_cull_counters,
+            shadow_cull_counters_rb,
+            shadow_dummy_occ,
+            shadow_dummy_hiz,
+            shadow_hiz_sampler,
+            shadow_cull_params,
         }
     }
 
@@ -765,6 +924,12 @@ impl ShadowMapSystem {
         (pipeline, pipeline_layout, ds_layout)
     }
 
+    /// Read last shadow MDI cull stats `(surviving_draws, surviving_quads)` after GPU fence completes.
+    pub fn last_shadow_mdi_stats(&self) -> (u32, u32) {
+        let g = self.shadow_cull_counters_rb.read().unwrap();
+        (g[0], g[3])
+    }
+
     pub fn render_shadow_map(
         &mut self,
         before_future: Box<dyn GpuFuture>,
@@ -773,6 +938,27 @@ impl ShadowMapSystem {
         static_vertex_buffer: Subbuffer<[QuadVertex]>,
         static_index_buffer: Subbuffer<[u16]>,
         active_cascades: usize,
+    ) -> Box<dyn GpuFuture> {
+        self.render_shadow_map_with_mdi(
+            before_future,
+            world_buffers,
+            sun_data,
+            static_vertex_buffer,
+            static_index_buffer,
+            active_cascades,
+            None,
+        )
+    }
+
+    pub fn render_shadow_map_with_mdi(
+        &mut self,
+        before_future: Box<dyn GpuFuture>,
+        world_buffers: &GpuWorldBuffers,
+        sun_data: &SunGpuData,
+        static_vertex_buffer: Subbuffer<[QuadVertex]>,
+        static_index_buffer: Subbuffer<[u16]>,
+        active_cascades: usize,
+        mdi: Option<&SparseMdiData>,
     ) -> Box<dyn GpuFuture> {
         let layout = &self.descriptor_set_layout;
         let descriptor_set = DescriptorSet::new(
@@ -826,6 +1012,28 @@ impl ShadowMapSystem {
             sd[2] < 0.0,
         ];
 
+        let use_mdi = self.mdi_supported
+            && mdi.map(|m| m.draw_meta_count > 0).unwrap_or(false);
+        if let Some(m) = mdi {
+            if use_mdi && (m.draw_meta_count as u64) > self.shadow_cmds_buf.len() {
+                let new_cap = (m.draw_meta_count as u64).next_power_of_two().max(65_536);
+                self.shadow_cmds_buf = Buffer::new_slice::<DrawIndexedIndirectCommand>(
+                    self.memory_allocator.clone(),
+                    BufferCreateInfo {
+                        usage: BufferUsage::STORAGE_BUFFER | BufferUsage::INDIRECT_BUFFER,
+                        ..Default::default()
+                    },
+                    AllocationCreateInfo {
+                        memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                        ..Default::default()
+                    },
+                    new_cap,
+                )
+                .expect("Failed to grow shadow_cmds_buf");
+            }
+        }
+        let max_cmds = self.shadow_cmds_buf.len() as u32;
+
         for i in 0..cascade_count {
             let blur_radius: u32 = match i {
                 0 => 1,
@@ -837,7 +1045,71 @@ impl ShadowMapSystem {
             let light_mvp = shadow_vs::LightMVP {
                 light_space_matrix: sun_data.light_space_matrices[i],
                 sun_dir: sun_data.sun_direction,
+                shadow_origin: sun_data.shadow_origin,
             };
+
+            if let Some(m) = mdi.filter(|_| use_mdi) {
+                {
+                    let mut p = self.shadow_cull_params[i].write().unwrap();
+                    *p = cull_mdi_hiz::CullParams {
+                        cur_vp: sun_data.light_space_matrices[i],
+                        prev_vp: Mat4::IDENTITY.to_cols_array_2d(),
+                        cam_or_origin: sun_data.shadow_origin,
+                        dir_or_delta: sun_data.sun_direction,
+                        meta: [0, m.draw_meta_count, max_cmds, 0],
+                        hiz_info: [1.0, 1.0, 0.0, 0.0],
+                    };
+                }
+                let cull_ds = DescriptorSet::new(
+                    self.descriptor_set_allocator.clone(),
+                    self.cull_pipeline.layout().set_layouts()[0].clone(),
+                    [
+                        WriteDescriptorSet::buffer(0, m.draw_meta.clone()),
+                        WriteDescriptorSet::buffer(1, world_buffers.chunk_positions_buffer.clone()),
+                        WriteDescriptorSet::buffer(2, self.shadow_cmds_buf.clone()),
+                        WriteDescriptorSet::buffer(3, self.shadow_cull_counters.clone()),
+                        WriteDescriptorSet::buffer(4, self.shadow_dummy_occ.clone()),
+                        WriteDescriptorSet::image_view_sampler(
+                            5,
+                            self.shadow_dummy_hiz.clone(),
+                            self.shadow_hiz_sampler.clone(),
+                        ),
+                        WriteDescriptorSet::buffer(6, self.shadow_cull_params[i].clone()),
+                    ],
+                    [],
+                )
+                .unwrap();
+                builder
+                    .bind_pipeline_compute(self.cull_pipeline.clone())
+                    .unwrap()
+                    .bind_descriptor_sets(
+                        PipelineBindPoint::Compute,
+                        self.cull_pipeline.layout().clone(),
+                        0,
+                        cull_ds,
+                    )
+                    .unwrap()
+                    .push_constants(
+                        self.cull_pipeline.layout().clone(),
+                        0,
+                        cull_mdi_hiz::ModePC { mode: 3, has_hiz: 0 },
+                    )
+                    .unwrap();
+                unsafe {
+                    builder.dispatch([1, 1, 1]).unwrap();
+                }
+                builder
+                    .push_constants(
+                        self.cull_pipeline.layout().clone(),
+                        0,
+                        cull_mdi_hiz::ModePC { mode: 0, has_hiz: 0 },
+                    )
+                    .unwrap();
+                let wgs = (m.draw_meta_count + 255) / 256;
+                unsafe {
+                    builder.dispatch([wgs.max(1), 1, 1]).unwrap();
+                }
+            }
 
             // Shadow render
             builder
@@ -877,9 +1149,19 @@ impl ShadowMapSystem {
                 .bind_index_buffer(static_index_buffer.clone())
                 .unwrap();
 
-            // When 6-face buckets are available (Sparse Mode 7), skip the 3 back-facing face buckets
-            // completely on CPU -> 50% of quads NEVER enter the GPU input assembler!
-            if let Some(ranges) = world_buffers.face_ranges {
+            if use_mdi {
+                unsafe {
+                    builder
+                        .draw_indexed_indirect_count(
+                            self.shadow_cmds_buf.clone(),
+                            self.shadow_cull_counters.clone().index(0),
+                            max_cmds,
+                        )
+                        .unwrap();
+                }
+            } else if let Some(ranges) = world_buffers.face_ranges {
+                // When 6-face buckets are available (Sparse Mode 7), skip the 3 back-facing face buckets
+                // completely on CPU -> 50% of quads NEVER enter the GPU input assembler!
                 for f in 0..6 {
                     let (first, count) = ranges[f];
                     if sun_face_visible[f] && count > 0 {
@@ -895,6 +1177,15 @@ impl ShadowMapSystem {
             }
 
             builder.end_render_pass(Default::default()).unwrap();
+
+            if use_mdi && i == 0 {
+                builder
+                    .copy_buffer(CopyBufferInfo::buffers(
+                        self.shadow_cull_counters.clone(),
+                        self.shadow_cull_counters_rb.clone(),
+                    ))
+                    .unwrap();
+            }
 
             // Pass 1: H blur (shadow → temp)
             Self::add_blur_pass(&mut builder, &self.blur_pipeline, &self.blur_pipeline_layout,

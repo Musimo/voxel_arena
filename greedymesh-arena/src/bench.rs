@@ -115,24 +115,49 @@ impl BenchmarkSystem {
     }
 
     pub fn format_chunks_per_sec(cps: f64) -> String {
-        if cps >= 1_000_000.0 {
+        if cps >= 1_000_000_000.0 {
+            format!("{:.2}B ch/s", cps / 1_000_000_000.0)
+        } else if cps >= 1_000_000.0 {
             format!("{:.2}M ch/s", cps / 1_000_000.0)
         } else if cps >= 1_000.0 {
-            format!("{:.1}k ch/s", cps / 1_000.0)
+            format!("{:.2}K ch/s", cps / 1_000.0)
         } else {
             format!("{:.0} ch/s", cps)
         }
     }
 
     pub fn format_voxel_count(voxels: u64) -> String {
-        if voxels >= 1_000_000_000 {
-            format!("{:.2}B", voxels as f64 / 1_000_000_000.0)
-        } else if voxels >= 1_000_000 {
-            format!("{:.2}M", voxels as f64 / 1_000_000.0)
-        } else if voxels >= 1_000 {
-            format!("{:.1}k", voxels as f64 / 1_000.0)
+        Self::format_voxel_count_f64(voxels as f64)
+    }
+
+    pub fn format_voxel_count_f64(voxels: f64) -> String {
+        if !voxels.is_finite() || voxels <= 0.0 {
+            return "0".to_string();
+        }
+        if voxels >= 1e33 {
+            format!("{:.2e}", voxels)
+        } else if voxels >= 1e30 {
+            format!("{:.2}Q", voxels / 1e30)
+        } else if voxels >= 1e27 {
+            format!("{:.2}R", voxels / 1e27)
+        } else if voxels >= 1e24 {
+            format!("{:.2}Y", voxels / 1e24)
+        } else if voxels >= 1e21 {
+            format!("{:.2}Z", voxels / 1e21)
+        } else if voxels >= 1e18 {
+            format!("{:.2}E", voxels / 1e18)
+        } else if voxels >= 1e15 {
+            format!("{:.2}P", voxels / 1e15)
+        } else if voxels >= 1e12 {
+            format!("{:.2}T", voxels / 1e12)
+        } else if voxels >= 1e9 {
+            format!("{:.2}B", voxels / 1e9)
+        } else if voxels >= 1e6 {
+            format!("{:.2}M", voxels / 1e6)
+        } else if voxels >= 1e3 {
+            format!("{:.2}K", voxels / 1e3)
         } else {
-            format!("{}", voxels)
+            format!("{:.0}", voxels)
         }
     }
 
@@ -682,16 +707,17 @@ impl BenchmarkSystem {
             "Mesh: -".to_string()
         };
 
+        let qpc = (quad_count as f64 / active_chunks.max(1) as f64).round() as u64;
         format!(
-            "[{}] FPS:{} | Voxels:{} | {} | Quads:{} ({:.0}/act.ch) | Ch:{}/{} ({}x{}x{}) | ({:.0},{:.0},{:.0}) | {:.0}MB",
+            "[{}] FPS:{} | Voxels:{} | {} | Quads:{} ({}/act.ch) | Ch:{}/{} ({}x{}x{}) | ({:.0},{:.0},{:.0}) | {:.0}MB",
             mesher_id,
             self.current_fps,
             Self::format_voxel_count(solid_voxels),
             mesh_part,
-            quad_count,
-            quad_count as f32 / active_chunks.max(1) as f32,
-            active_chunks,
-            total_chunks,
+            Self::format_voxel_count(quad_count as u64),
+            Self::format_voxel_count(qpc),
+            Self::format_voxel_count(active_chunks as u64),
+            Self::format_voxel_count(total_chunks as u64),
             dims.size_x,
             dims.size_y,
             dims.size_z,

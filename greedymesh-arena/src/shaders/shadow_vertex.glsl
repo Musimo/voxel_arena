@@ -7,6 +7,7 @@ layout(location = 2) in uint chunk_idx_ao;
 layout(push_constant) uniform LightMVP {
     mat4 light_space_matrix;
     vec4 sun_dir;
+    vec4 shadow_origin;
 } light;
 
 layout(std430, set = 0, binding = 0) readonly buffer ChunkPositions {
@@ -50,7 +51,9 @@ void main() {
     }
 
     uint chunk_idx = chunk_idx_ao;
-    vec3 chunk_pos = chunk_positions[chunk_idx].xyz;
+    vec4 cp = chunk_positions[chunk_idx];
+    vec3 chunk_pos = cp.xyz;
+    float vox_scale = (cp.w > 0.5) ? cp.w : 1.0;
 
     vec3 quad_pos = unpackPosition(packed_data);
     float w = float(unpackWidth(packed_data));
@@ -67,6 +70,6 @@ void main() {
     else if (face == 4u) v = vec3(a * w, b * h, 1.0);
     else v = vec3(a * w, b * h, 0.0);
 
-    vec3 world_pos = chunk_pos + quad_pos + v;
-    gl_Position = light.light_space_matrix * vec4(world_pos, 1.0);
+    vec3 rel_pos = (chunk_pos - light.shadow_origin.xyz) + (quad_pos + v) * vox_scale;
+    gl_Position = light.light_space_matrix * vec4(rel_pos, 1.0);
 }

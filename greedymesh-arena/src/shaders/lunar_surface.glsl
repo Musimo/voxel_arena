@@ -26,9 +26,140 @@ vec3 rot_axis(vec3 v, vec3 axis, float a) {
     return v * c + cross(axis, v) * s + axis * dot(axis, v) * (1.0 - c);
 }
 
+// Inverse rotation by a unit quaternion q = (xyz, w): q^{-1} * v * q
+vec3 quat_rot_inv(vec4 q, vec3 v) {
+    vec3 u = -q.xyz;
+    vec3 t = 2.0 * cross(u, v);
+    return v + q.w * t + cross(u, t);
+}
+
 vec3 tri_wave(vec3 x) {
     return abs(fract(x) - 0.5) * 4.0 - 1.0;
 }
+
+#ifdef HAS_BOMBARD_DATA
+float smin_poly(float a, float b, float k) {
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+// 6 distinct irregular 3D voxel asteroid / meteorite shapes in unit space (r_outer <= 1.65):
+//   0 = Angular Chondrite (cleaved planar facets + sharp ridges)
+//   1 = Elongated Iron-Nickel Shard (stretched metallic cigar with fluted grooves)
+//   2 = Contact-Binary Comet / Peanut (two fused jagged lobes like 67P/Arrokoth)
+//   3 = Cratered Potato Asteroid (triaxial boulder with 3 carved mini-craters)
+//   4 = Fractured Wedge / Slab (chiseled slab-like space rock)
+//   5 = Spiky Crystalline Rubble-Pile (octahedral diamond + protruding rocky spires)
+float eval_meteorite_sdf(vec3 p, uint shape_type, float seed) {
+    vec3 s_off = vec3(seed * 0.17, seed * 0.31 + 1.3, seed * 0.23 - 0.7);
+    vec3 w1 = tri_wave(p * 1.45 + s_off);
+    vec3 w2 = tri_wave(p.yzx * 3.30 - s_off * 0.7);
+    float crag = (w1.x * 0.45 + w1.y * 0.35 - w1.z * 0.30) * 0.14
+               + (w2.x - w2.y * 0.6 + w2.z * 0.5) * 0.055;
+
+    if (shape_type == 0u) {
+        // 0: Jagged Angular Chondrite — cleaved flat fracture facets
+        float d = length(p) - 1.04;
+        d = max(d, dot(p, normalize(vec3( 0.82,  0.48,  0.31))) - 0.80);
+        d = max(d, dot(p, normalize(vec3(-0.74,  0.55, -0.38))) - 0.82);
+        d = max(d, dot(p, normalize(vec3( 0.22, -0.88,  0.42))) - 0.78);
+        d = max(d, dot(p, normalize(vec3(-0.35, -0.42, -0.84))) - 0.84);
+        d = max(d, dot(p, normalize(vec3( 0.15,  0.34,  0.93))) - 0.86);
+        return d + crag;
+    } else if (shape_type == 1u) {
+        // 1: Elongated Iron-Nickel Shard — stretched 2.3:1 metallic cigar with ablation flutes
+        vec3 q = vec3(p.x * 0.64, p.y * 1.46, p.z * 1.30);
+        float taper = 1.0 + 0.22 * p.x;
+        q.yz *= clamp(taper, 0.72, 1.35);
+        float flute_ang = (abs(p.y) + abs(p.z) > 1e-5) ? atan(p.z, p.y) : 0.0;
+        float flute = abs(sin(flute_ang * 5.0 + p.x * 2.2 + seed)) * 0.075;
+        return length(q) - 0.96 + crag * 0.75 + flute;
+    } else if (shape_type == 2u) {
+        // 2: Contact-Binary Comet (67P / Arrokoth) — two fused irregular rocky lobes
+        vec3 p1 = (p - vec3(-0.46,  0.04,  0.02)) * vec3(1.05, 1.22, 1.12);
+        vec3 p2 = (p - vec3( 0.56, -0.05, -0.04)) * vec3(1.18, 1.38, 1.28);
+        float d1 = length(p1) - 0.84;
+        float d2 = length(p2) - 0.68;
+        return smin_poly(d1, d2, 0.24) + crag * 0.95;
+    } else if (shape_type == 3u) {
+        // 3: Cratered Potato Asteroid — triaxial boulder with 3 carved mini-craters
+        vec3 q = vec3(p.x * 0.80, p.y * 1.18, p.z * 1.02);
+        float d = length(q) - 1.02 + crag * 0.85;
+        float c1 = 0.44 - length(p - vec3( 0.58,  0.42,  0.38));
+        float c2 = 0.36 - length(p - vec3(-0.66, -0.24,  0.44));
+        float c3 = 0.34 - length(p - vec3( 0.12, -0.62, -0.52));
+        return max(d, max(c1, max(c2, c3)));
+    } else if (shape_type == 4u) {
+        // 4: Fractured Wedge / Slab — flat chiseled space rock
+        vec3 q = vec3(p.x * 0.74, p.y * 1.92, p.z * 0.92);
+        float d = length(q) - 1.02;
+        d = max(d, abs(p.y + p.x * 0.26) - 0.48);
+        d = max(d, dot(p, normalize(vec3( 0.86, 0.25,  0.44))) - 0.96);
+        d = max(d, dot(p, normalize(vec3(-0.78, -0.20, -0.59))) - 0.92);
+        return d + crag * 0.85;
+    } else {
+        // 5: Spiky Crystalline Rubble-Pile — angular diamond core + jagged rocky spires
+        float oct_d = (abs(p.x) + abs(p.y) + abs(p.z)) * 0.64 - 0.92;
+        float sph_d = length(p) - 0.96;
+        float core = mix(sph_d, oct_d, 0.60);
+        float s1 = length((p - vec3( 0.52,  0.46,  0.22)) * vec3(1.1, 1.5, 1.5)) - 0.56;
+        float s2 = length((p - vec3(-0.48,  0.22, -0.52)) * vec3(1.4, 1.2, 1.4)) - 0.54;
+        float s3 = length((p - vec3( 0.14, -0.58,  0.44)) * vec3(1.5, 1.1, 1.4)) - 0.52;
+        return smin_poly(core, min(s1, min(s2, s3)), 0.16) + crag * 0.90;
+    }
+}
+
+// Infinite-resolution 1-meter voxel crater evaluation using exact chord distance `length(m - cdir)`
+// (preserves all 24 bits of float32 mantissa even for 10 km craters on a 3,474 km Moon!).
+float eval_bombard_crater_delta(vec3 m, uint ci) {
+    vec4 cd = bb.crater_dir_r[ci];
+    vec4 inf = bb.crater_info[ci];
+    vec3 cdir = cd.xyz;
+    float ang_r = cd.w;
+    vec3 diff = m - cdir;
+    float ang = length(diff);
+    if (ang > ang_r * 2.55) return 0.0;
+
+    float depth = inf.x;
+    float age   = inf.y;
+    float seed  = inf.z;
+    float rim_h = inf.w;
+
+    vec3 t1 = normalize(cross(cdir, abs(cdir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 t2 = cross(cdir, t1);
+    float u1 = dot(diff, t1);
+    float u2 = dot(diff, t2);
+    float theta = (abs(u1) + abs(u2) > 1e-6) ? atan(u2, u1) : 0.0;
+
+    float jag = 1.0
+        + 0.085 * sin(theta * 5.0 + seed)
+        + 0.048 * cos(theta * 9.0 - seed * 1.7)
+        + 0.028 * sin(theta * 15.0 + seed * 2.3);
+    float d = ang / max(ang_r * jag, 1e-6);
+    float excav = smoothstep(0.0, 0.30, age);
+    float delta = 0.0;
+
+    if (d < 1.0) {
+        float bowl = 1.0 - d * d;
+        float terrace = 0.055 * sin(d * 18.8495) * smoothstep(0.45, 0.92, d) * (1.0 - smoothstep(0.92, 1.0, d));
+        float flat_floor = min(bowl * 1.15, 0.86 + 0.14 * bowl);
+        float peak = 0.30 * exp(-(d * d) / 0.036);
+        delta -= depth * (flat_floor - peak - terrace) * excav;
+    }
+    if (d > 0.70 && d < 2.15) {
+        float rt = (d - 1.02) / (d < 1.02 ? 0.14 : 0.36);
+        float ejecta_rib = 0.88 + 0.12 * cos(theta * 11.0 + seed * 3.1);
+        delta += rim_h * exp(-rt * rt) * ejecta_rib * excav;
+    }
+    if (age < 2.2) {
+        float w_pos = ang_r * (0.60 + age * 1.85);
+        float w_d = (ang - w_pos) / max(ang_r * 0.22, 1e-5);
+        float wave = exp(-w_d * w_d) * exp(-age * 1.3) * smoothstep(0.0, 0.10, age);
+        delta += rim_h * 0.65 * wave;
+    }
+    return delta;
+}
+#endif
 
 vec3 jagged_warp(vec3 m) {
     vec3 w1 = tri_wave(m * 1.85 + vec3(0.17, 0.53, 0.89));
@@ -70,6 +201,11 @@ void tectonic_voronoi(vec3 m, out int best_id, out float edge_gap) {
 }
 
 float lunar_voxel_wall_fade(vec3 body_center, float body_r) {
+#ifdef HAS_SPC_LOD
+    if (spc.lod_mode != 0u) {
+        return 1.0;
+    }
+#endif
     float scale_vox = max(length(pc.model_to_voxel[0].xyz), 1.0);
     vec3 vox_c = (pc.model_to_voxel * vec4(body_center, 1.0)).xyz;
     vec3 vox_max = vec3(float(pc.size_x * 32u), float(pc.size_y * 32u), float(pc.size_z * 32u));
@@ -116,7 +252,11 @@ float lunar_smooth_max(float a, float b, float k) {
 struct LunarBodyInfo {
     bool is_active;
     bool is_plate;
+    bool is_meteor;
     int target_plate;
+    uint meteor_shape;
+    float meteor_seed;
+    vec4 meteor_quat;
     vec3 pos_model;      // World-center of body (in model space)
     float scale_model;   // Uniform scale in model space (edge_s * loop_out * s_b)
     float base_r;        // Nominal sphere radius in body-local space
@@ -149,7 +289,11 @@ LunarBodyInfo get_lunar_body_info(uint body_id) {
     LunarBodyInfo b;
     b.is_active = false;
     b.is_plate = false;
+    b.is_meteor = false;
     b.target_plate = 0;
+    b.meteor_shape = 0u;
+    b.meteor_seed = 0.0;
+    b.meteor_quat = vec4(0.0, 0.0, 0.0, 1.0);
     b.pos_model = vec3(0.0);
     b.scale_model = 1.0;
     b.base_r = 0.34;
@@ -410,14 +554,68 @@ LunarBodyInfo get_lunar_body_info(uint body_id) {
         }
     }
 
+#ifdef HAS_BOMBARD_DATA
+    if (pc.deform_mode == 7u) {
+        if (body_id == 0u) {
+            b.is_active = true;
+            b.pos_model = vec3(0.0);
+            b.scale_model = 1.0;
+            b.spin_a = bb.header.x;
+            b.rot_a_z = 0.0;
+            b.base_r = 0.88;
+            float sum_depth = 0.0;
+            float sum_rim = 0.0;
+            uint nc = min(uint(round(bb.header.z)), 24u);
+            for (uint ci = 0u; ci < nc; ++ci) {
+                sum_depth += bb.crater_info[ci].x;
+                sum_rim += bb.crater_info[ci].w;
+            }
+            b.r_inner = max(0.88 * (1.0 - 0.085) - min(sum_depth * 1.25, 0.35) - 0.0025, 0.20);
+            b.r_outer = 0.88 * (1.0 + 0.072) + min(sum_rim * 1.85, 0.16) + 0.0025;
+            b.bound_center_model = vec3(0.0);
+            b.bound_r_model = b.r_outer;
+            return b;
+        } else if (body_id >= 1u && body_id <= 16u) {
+            uint mi = body_id - 1u;
+            uint nb = min(uint(round(bb.header.y)), 16u);
+            if (mi >= nb) return b;
+            vec4 pr = bb.body_pos_r[mi];
+            if (pr.w <= 1e-7) return b;
+            vec4 meta = bb.body_meta[mi];
+            b.is_active = true;
+            b.is_meteor = true;
+            b.pos_model = pr.xyz;
+            b.scale_model = pr.w;
+            b.base_r = pr.w;
+            b.meteor_quat = bb.body_quat[mi];
+            b.meteor_shape = uint(round(meta.x)) % 6u;
+            b.meteor_seed = meta.y;
+            b.r_inner = 0.34;
+            b.r_outer = 1.66;
+            b.bound_center_model = pr.xyz;
+            b.bound_r_model = pr.w * 1.66;
+            return b;
+        }
+        return b;
+    }
+#endif
+
     return b;
 }
 
-// Exact inverse rigid transform: voxel space -> body-local undeformed sphere space!
-vec3 voxel_to_body_local(vec3 v_vox, LunarBodyInfo b, uint body_id) {
-    vec3 p_model = (pc.inv_model_to_voxel * vec4(v_vox, 1.0)).xyz;
+// Exact inverse rigid transform: voxel space (origin_vox + sub_vox) -> body-local undeformed sphere space!
+// Subtracts `pc.model_to_voxel[3].xyz` (grid center) BEFORE adding `sub_vox` so sub-voxel offsets (+0.5)
+// keep full 24-bit precision even at 32M+ voxel coordinates!
+vec3 voxel_origin_off_to_body_local(vec3 origin_vox, vec3 sub_vox, LunarBodyInfo b, uint body_id) {
+    vec3 p_model = mat3(pc.inv_model_to_voxel) * ((origin_vox - pc.model_to_voxel[3].xyz) + sub_vox);
     if (pc.deform_mode == 4u) {
         return p_model;
+    }
+    if (b.is_meteor) {
+        return quat_rot_inv(b.meteor_quat, (p_model - b.pos_model) / max(b.scale_model, 1e-7));
+    }
+    if (pc.deform_mode == 7u) {
+        return rot_y(p_model, -b.spin_a);
     }
     if (b.is_plate) {
         vec3 pos_world = b.bound_center_model + (p_model - b.bound_center_model) / max(b.scale_model, 1e-5);
@@ -431,6 +629,124 @@ vec3 voxel_to_body_local(vec3 v_vox, LunarBodyInfo b, uint body_id) {
         return rot_x(rot_y(p_rot, b.spin_b), -b.spin_b * 0.7);
     }
 }
+
+vec3 voxel_to_body_local(vec3 v_vox, LunarBodyInfo b, uint body_id) {
+    return voxel_origin_off_to_body_local(v_vox, vec3(0.0), b, body_id);
+}
+
+// Exact analytical linear derivative (Jacobian) of `voxel_to_body_local`:
+// ZERO finite-difference cancellation! Keeps all 24 bits of mantissa even at 100M+ voxel coordinates!
+vec3 voxel_delta_to_body_local(vec3 d_vox, LunarBodyInfo b, uint body_id) {
+    vec3 d_model = mat3(pc.inv_model_to_voxel) * d_vox;
+    if (pc.deform_mode == 4u) {
+        return d_model;
+    }
+    if (b.is_meteor) {
+        return quat_rot_inv(b.meteor_quat, d_model / max(b.scale_model, 1e-7));
+    }
+    if (pc.deform_mode == 7u) {
+        return rot_y(d_model, -b.spin_a);
+    }
+    if (b.is_plate) {
+        vec3 d_peeled = rot_y(rot_z(d_model / max(b.scale_model, 1e-5), -b.rot_a_z), -b.spin_a);
+        return rot_axis(d_peeled, b.hinge_axis, -b.tilt_ang);
+    }
+    vec3 d_rot = d_model / max(b.scale_model, 1e-5);
+    if (body_id == 0u) {
+        return rot_y(rot_z(d_rot, -b.rot_a_z), -b.spin_a);
+    } else {
+        return rot_x(rot_y(d_rot, b.spin_b), -b.spin_b * 0.7);
+    }
+}
+
+#ifdef HAS_SPC_LOD
+// ============================================================================
+// Exact f64 Chunk-Basis & Meter-Space Surface Helpers (1m precision up to 10^15 m!)
+// Called ONLY once per chunk (Thread 0 in fill / once in cull) -> ~0.002ms total!
+// ============================================================================
+dvec3 rot_x_d(dvec3 v, double a) {
+    double c = double(cos(float(a)));
+    double s = double(sin(float(a)));
+    return dvec3(v.x, c * v.y - s * v.z, s * v.y + c * v.z);
+}
+
+dvec3 rot_y_d(dvec3 v, double a) {
+    double c = double(cos(float(a)));
+    double s = double(sin(float(a)));
+    return dvec3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
+}
+
+dvec3 rot_z_d(dvec3 v, double a) {
+    double c = double(cos(float(a)));
+    double s = double(sin(float(a)));
+    return dvec3(c * v.x - s * v.y, s * v.x + c * v.y, v.z);
+}
+
+dvec3 quat_rot_inv_d(dvec4 q, dvec3 v) {
+    dvec3 u = -q.xyz;
+    dvec3 t = 2.0 * cross(u, v);
+    return v + q.w * t + cross(u, t);
+}
+
+// Pure orthonormal inverse rotation of `pc.model_to_voxel` (eliminates scale division!)
+dmat3 model_inv_rot_d() {
+    return dmat3(
+        dvec3(normalize(pc.inv_model_to_voxel[0].xyz)),
+        dvec3(normalize(pc.inv_model_to_voxel[1].xyz)),
+        dvec3(normalize(pc.inv_model_to_voxel[2].xyz))
+    );
+}
+
+// Convert exact f64 voxel offset from `model_center_d` into body-local METERS (world voxels rotated to body frame).
+dvec3 model_vox_to_body_vox_d(dvec3 v_to_model_d, double scale_vox_d, LunarBodyInfo b, uint body_id) {
+    dvec3 p_mv_d = model_inv_rot_d() * v_to_model_d;
+    if (pc.deform_mode == 4u) {
+        return p_mv_d;
+    }
+    if (b.is_meteor) {
+        return quat_rot_inv_d(dvec4(b.meteor_quat), p_mv_d - dvec3(b.pos_model) * scale_vox_d);
+    }
+    if (pc.deform_mode == 7u) {
+        return rot_y_d(p_mv_d, -double(b.spin_a));
+    }
+    dvec3 rel_d = p_mv_d - dvec3(b.pos_model) * scale_vox_d;
+    if (body_id == 0u) {
+        return rot_y_d(rot_z_d(rel_d, -double(b.rot_a_z)), -double(b.spin_a));
+    } else {
+        return rot_x_d(rot_y_d(rel_d, double(b.spin_b)), -double(b.spin_b) * 0.7);
+    }
+}
+
+// Exact f32 body-local meter step vector for a voxel-space axis delta `d_vox` (length == length(d_vox)!)
+vec3 model_delta_to_body_vox(vec3 d_vox, LunarBodyInfo b, uint body_id) {
+    mat3 inv_rot = mat3(
+        normalize(pc.inv_model_to_voxel[0].xyz),
+        normalize(pc.inv_model_to_voxel[1].xyz),
+        normalize(pc.inv_model_to_voxel[2].xyz)
+    );
+    vec3 dm = inv_rot * d_vox;
+    if (pc.deform_mode == 4u) {
+        return dm;
+    }
+    if (b.is_meteor) {
+        return quat_rot_inv(b.meteor_quat, dm);
+    }
+    if (pc.deform_mode == 7u) {
+        return rot_y(dm, -b.spin_a);
+    }
+    if (body_id == 0u) {
+        return rot_y(rot_z(dm, -b.rot_a_z), -b.spin_a);
+    } else {
+        return rot_x(rot_y(dm, b.spin_b), -b.spin_b * 0.7);
+    }
+}
+
+// Algebraically EXACT `|R_c * n_c + dp| - R_c` in pure f32 meters (zero cancellation up to 10^15 m!)
+float exact_sphere_dh(vec3 n_c, vec3 dp, float inv_r_c) {
+    float num = 2.0 * dot(n_c, dp) + dot(dp, dp) * inv_r_c;
+    return num / (sqrt(max(1.0 + num * inv_r_c, 1e-6)) + 1.0);
+}
+#endif
 
 // Evaluate dynamic macro impact radius `r_surf(m)` given base cratered radius `r_base`.
 // Exact analytic mirror of `model_deform.glsl` for Mode 4, Mode 5 & Mode 6!

@@ -16,6 +16,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform StagePC {
     uint body_id;
     uint stage;
+    uint lod_mode; // 0 = uniform single-LOD, 1 = GPU Clipmap Multi-LOD
 } spc;
 
 layout(std430, set = 0, binding = 0) buffer PageTable {
@@ -50,6 +51,7 @@ layout(set = 0, binding = 8) uniform samplerCube live_rad_cube_a;
 layout(set = 0, binding = 11) uniform samplerCube live_rad_cube_b;
 layout(set = 0, binding = 12) uniform samplerCube base_disp_cube_a;
 layout(set = 0, binding = 13) uniform samplerCube base_voro_cube_a;
+layout(set = 0, binding = 15) uniform sampler2D lunar_detail_tex;
 
 layout(std140, set = 0, binding = 9) uniform LunarParams {
     mat4 model_to_voxel;
@@ -66,6 +68,12 @@ layout(std140, set = 0, binding = 9) uniform LunarParams {
     uint max_solid_slots;
     uint max_shell_slots;
     uint solid_mode;
+    vec4 cam_pos_frustum;
+    vec4 frustum_left;
+    vec4 frustum_right;
+    vec4 frustum_bottom;
+    vec4 frustum_top;
+    vec4 frustum_near;
 } pc;
 
 layout(std140, set = 0, binding = 10) uniform SandboxData {
@@ -93,17 +101,65 @@ layout(std140, set = 0, binding = 10) uniform SandboxData {
     vec4 burst_vel_b[4];
 } sb;
 
+layout(std140, set = 0, binding = 14) uniform BombardData {
+    vec4 header;
+    vec4 body_pos_r[16];
+    vec4 body_quat[16];
+    vec4 body_meta[16];
+    vec4 crater_dir_r[24];
+    vec4 crater_info[24];
+} bb;
+
+layout(std430, set = 0, binding = 16) buffer SlotVoxCount {
+    uint slot_vox_count[];
+};
+
+layout(std430, set = 0, binding = 17) readonly buffer FreeSlots {
+    uint free_slots[];
+};
+
+#define HAS_BOMBARD_DATA
+#define HAS_SPC_LOD
 #include "lunar_surface.glsl"
+
+double read_pt_f64(uint idx) {
+    return packDouble2x32(uvec2(page_table[idx], page_table[idx + 1u]));
+}
+
+dvec3 read_pt_dvec3(uint idx) {
+    return dvec3(read_pt_f64(idx), read_pt_f64(idx + 2u), read_pt_f64(idx + 4u));
+}
 
 shared vec3 s_p000;
 shared vec3 s_dp_dx;
 shared vec3 s_dp_dy;
 shared vec3 s_dp_dz;
 shared float s_inv_scale;
+shared float s_det_a1;
+shared float s_det_a2;
+shared float s_det_a3;
+// Exact f64-anchored meter-space chunk basis (active when lod_mode != 0 && R_c_d >= 64 * vox_step!)
+shared uint s_use_f64_meters;
+shared vec3 s_nc;
+shared float s_inv_rc;
+shared float s_hc_vox;
+shared float s_rbase_c;
+shared float s_eff_scale;
+shared uint s_face_id;
+shared vec2 s_uv1_c;
+shared vec2 s_uv2_c;
+shared vec2 s_uv3_c;
 shared uint s_is_active;
 shared uint s_is_plate;
+shared uint s_is_meteor;
+shared uint s_meteor_shape;
+shared float s_meteor_seed;
 shared int s_target_plate;
 shared float s_base_r;
+shared uint s_hit_craters[24];
+shared uint s_hit_count;
+shared float s_crater_pad;
+shared float s_sub_crater_pad;
 
 shared uint s_any_one;
 shared uint s_any_zero;
@@ -111,10 +167,84 @@ shared uint s_slot;
 shared uint s_was_existing;
 shared uint s_warp_vox[8];
 
-float sample_live_r(vec3 p) {
+float sample_base_r(vec3 p) {
     return (spc.body_id == 0u)
         ? textureLod(live_rad_cube_a, p, 0.0).r
         : textureLod(live_rad_cube_b, p, 0.0).r;
+}
+
+float sample_detail_tex(vec3 u) {
+    if (s_det_a1 <= 0.0 && s_det_a2 <= 0.0 && s_det_a3 <= 0.0) {
+        return 0.0;
+    }
+    vec3 a = abs(u);
+    float m1 = max(a.x, max(a.y, a.z));
+    float m2 = a.x + a.y + a.z - m1 - min(a.x, min(a.y, a.z));
+    float ew = clamp((0.996 - m2 / max(m1, 1e-6)) * 28.0, 0.0, 1.0);
+    vec2 uv = (a.x >= a.y && a.x >= a.z) ? (u.zy / max(a.x, 1e-6))
+            : (a.y >= a.z)               ? (u.xz / max(a.y, 1e-6))
+                                         : (u.xy / max(a.z, 1e-6));
+    float dh = 0.0;
+    if (s_det_a1 > 0.0) {
+        dh += textureLod(lunar_detail_tex, uv * 55.0 + vec2(0.13, 0.37), 0.0).r * s_det_a1;
+    }
+    if (s_det_a2 > 0.0) {
+        vec2 uv2 = vec2(uv.x * 0.7986 - uv.y * 0.6018, uv.x * 0.6018 + uv.y * 0.7986);
+        dh += textureLod(lunar_detail_tex, uv2 * 460.0 + vec2(0.61, 0.29), 0.0).r * s_det_a2;
+    }
+    if (s_det_a3 > 0.0) {
+        vec2 uv3 = vec2(uv.x * 0.2924 - uv.y * 0.9563, uv.x * 0.9563 + uv.y * 0.2924);
+        dh += textureLod(lunar_detail_tex, uv3 * 3900.0 + vec2(0.41, 0.83), 0.0).r * s_det_a3;
+    }
+    return dh * ew;
+}
+
+float sample_detail_meters(vec3 u, vec3 dp) {
+    if (s_det_a1 <= 0.0 && s_det_a2 <= 0.0 && s_det_a3 <= 0.0) {
+        return 0.0;
+    }
+    vec3 a = abs(u);
+    float m1 = max(a.x, max(a.y, a.z));
+    float m2 = a.x + a.y + a.z - m1 - min(a.x, min(a.y, a.z));
+    float ew = clamp((0.996 - m2 / max(m1, 1e-6)) * 28.0, 0.0, 1.0);
+    vec2 dpf = (s_face_id == 0u) ? dp.zy : ((s_face_id == 1u) ? dp.xz : dp.xy);
+    float dh = 0.0;
+    if (s_det_a1 > 0.0) {
+        dh += textureLod(lunar_detail_tex, s_uv1_c + dpf * (1.0 / 25000.0), 0.0).r * s_det_a1;
+    }
+    if (s_det_a2 > 0.0) {
+        vec2 dpf2 = vec2(dpf.x * 0.7986 - dpf.y * 0.6018, dpf.x * 0.6018 + dpf.y * 0.7986);
+        dh += textureLod(lunar_detail_tex, s_uv2_c + dpf2 * (1.0 / 3000.0), 0.0).r * s_det_a2;
+    }
+    if (s_det_a3 > 0.0) {
+        vec2 dpf3 = vec2(dpf.x * 0.2924 - dpf.y * 0.9563, dpf.x * 0.9563 + dpf.y * 0.2924);
+        dh += textureLod(lunar_detail_tex, s_uv3_c + dpf3 * (1.0 / 350.0), 0.0).r * s_det_a3;
+    }
+    return dh * ew;
+}
+
+float sample_bombard_craters(vec3 u) {
+    float off = 0.0;
+    for (uint ci = 0u; ci < s_hit_count; ++ci) {
+        off += eval_bombard_crater_delta(u, s_hit_craters[ci]);
+    }
+    return off;
+}
+
+float sample_detail_offset(vec3 p) {
+    if (s_det_a1 <= 0.0 && s_det_a2 <= 0.0 && s_det_a3 <= 0.0 && s_hit_count == 0u) {
+        return 0.0;
+    }
+    vec3 u = normalize(p + vec3(1e-7));
+    float off = sample_detail_tex(u);
+    if (s_hit_count > 0u) {
+        off += sample_bombard_craters(u);
+    }
+    return off;
+}
+
+float sample_live_r(vec3 p) {
+    return sample_base_r(p) + sample_detail_offset(p);
 }
 
 void main() {
@@ -127,8 +257,28 @@ void main() {
     uint cz = entry.z;
     bool force_solid = (entry.w & 1u) != 0u;
     bool has_cliff   = (entry.w & 2u) != 0u;
+    uint lod = (spc.lod_mode != 0u) ? (entry.w >> 8u) : 0u;
+    uint base_lod = (spc.lod_mode != 0u) ? page_table[3] : 0u;
+    float vox_step = exp2(float(base_lod + lod));
 
-    uint vidx = cx * (pc.size_y * pc.size_z) + cy * pc.size_z + cz;
+    uint vidx;
+    uvec3 store_c;
+    vec3 origin_vox;
+    if (spc.lod_mode != 0u) {
+        uint hb = 4u + lod * 4u;
+        vec3 lod_orig_rel = uintBitsToFloat(uvec3(page_table[hb], page_table[hb + 1u], page_table[hb + 2u]));
+        uint pt_base = page_table[hb + 3u];
+        uint pm = page_table[68u + lod * 4u + 3u];
+        uvec3 min_mod = uvec3(pm & 127u, (pm >> 7u) & 127u, (pm >> 14u) & 127u);
+        uvec3 tc = (uvec3(cx, cy, cz) + min_mod) & 127u;
+        store_c = tc;
+        vidx = pt_base + (tc.x << 14u) + (tc.y << 7u) + tc.z;
+        origin_vox = lod_orig_rel + vec3(float(cx), float(cy), float(cz)) * (32.0 * vox_step);
+    } else {
+        store_c = uvec3(cx, cy, cz);
+        vidx = cx * (pc.size_y * pc.size_z) + cy * pc.size_z + cz;
+        origin_vox = vec3(float(cx * 32u), float(cy * 32u), float(cz * 32u));
+    }
     if (page_table[vidx] == 0xFFFFFFFEu) {
         return;
     }
@@ -138,21 +288,113 @@ void main() {
         LunarBodyInfo b = get_lunar_body_info(spc.body_id);
         s_is_active = b.is_active ? 1u : 0u;
         s_is_plate = b.is_plate ? 1u : 0u;
+        s_is_meteor = b.is_meteor ? 1u : 0u;
+        s_meteor_shape = b.meteor_shape;
+        s_meteor_seed = b.meteor_seed;
         s_target_plate = b.target_plate;
         s_base_r = b.base_r;
         s_any_one = 0u;
         s_any_zero = 0u;
+        s_hit_count = 0u;
+        s_crater_pad = 0.0;
+        s_sub_crater_pad = 0.0;
+        s_use_f64_meters = 0u;
 
-        float world_scale = max(length(pc.model_to_voxel[0].xyz), 1.0);
-        float scale_eff = max(world_scale * b.scale_model, 1e-4);
-        s_inv_scale = 1.0 / scale_eff;
+        double scale_vox_d = double(max(length(pc.model_to_voxel[0].xyz), 1.0));
+        double eff_scale_d = scale_vox_d * max(double(b.scale_model), 1e-7);
+        bool use_f64 = false;
+        dvec3 Pc_vox_d = dvec3(0.0);
+        double R_c_d = 0.0;
+        if (spc.lod_mode != 0u && !b.is_plate) {
+            uint hd = 132u + lod * 8u;
+            dvec3 lod_to_model_d = read_pt_dvec3(hd);
+            scale_vox_d = read_pt_f64(hd + 6u);
+            eff_scale_d = scale_vox_d * max(double(b.scale_model), 1e-7);
+            double vs_d = double(vox_step);
+            dvec3 vc_to_model_d = lod_to_model_d + (dvec3(double(cx), double(cy), double(cz)) * 32.0 + dvec3(16.0)) * vs_d;
+            Pc_vox_d = model_vox_to_body_vox_d(vc_to_model_d, scale_vox_d, b, spc.body_id);
+            R_c_d = length(Pc_vox_d);
+            use_f64 = (!b.is_meteor && R_c_d >= 64.0 * vs_d);
+        }
 
-        vec3 base_v = vec3(float(cx * 32u) + 0.5, float(cy * 32u) + 0.5, float(cz * 32u) + 0.5);
-        vec3 p000 = voxel_to_body_local(base_v, b, spc.body_id);
-        s_p000 = p000;
-        s_dp_dx = voxel_to_body_local(base_v + vec3(1.0, 0.0, 0.0), b, spc.body_id) - p000;
-        s_dp_dy = voxel_to_body_local(base_v + vec3(0.0, 1.0, 0.0), b, spc.body_id) - p000;
-        s_dp_dz = voxel_to_body_local(base_v + vec3(0.0, 0.0, 1.0), b, spc.body_id) - p000;
+        float scale_eff = float(eff_scale_d);
+        s_eff_scale = scale_eff;
+        s_inv_scale = float(double(vox_step) / eff_scale_d);
+
+        if (use_f64) {
+            s_use_f64_meters = 1u;
+            vec3 N_c = vec3(Pc_vox_d / R_c_d);
+            float r_base_c = sample_base_r(N_c);
+            s_nc = N_c;
+            s_inv_rc = float(1.0 / R_c_d);
+            s_rbase_c = r_base_c;
+            s_hc_vox = float(R_c_d - double(r_base_c) * eff_scale_d);
+
+            // Body-local meter steps (exact length == vox_step, pure f32!)
+            s_dp_dx = model_delta_to_body_vox(vec3(vox_step, 0.0, 0.0), b, spc.body_id);
+            s_dp_dy = model_delta_to_body_vox(vec3(0.0, vox_step, 0.0), b, spc.body_id);
+            s_dp_dz = model_delta_to_body_vox(vec3(0.0, 0.0, vox_step), b, spc.body_id);
+            s_p000 = -(s_dp_dx + s_dp_dy + s_dp_dz) * 15.5;
+
+            // World-meter 3-cascade detail amplitudes (meters!) & f64-wrapped tile UVs
+            s_det_a1 = smoothstep(5500.0, 14000.0, scale_eff) * smoothstep(900.0, 180.0, vox_step) * min(scale_eff * 0.0018, 280.0);
+            s_det_a2 = smoothstep(40000.0, 120000.0, scale_eff) * smoothstep(110.0, 22.0, vox_step) * min(scale_eff * 0.00028, 38.0);
+            s_det_a3 = smoothstep(300000.0, 900000.0, scale_eff) * smoothstep(13.0, 2.5, vox_step) * min(scale_eff * 0.000045, 6.0);
+
+            vec3 an = abs(N_c);
+            uint face_id = (an.x >= an.y && an.x >= an.z) ? 0u : ((an.y >= an.z) ? 1u : 2u);
+            s_face_id = face_id;
+            dvec2 pf_d = (face_id == 0u) ? Pc_vox_d.zy : ((face_id == 1u) ? Pc_vox_d.xz : Pc_vox_d.xy);
+            s_uv1_c = vec2(fract(pf_d / 25000.0)) + vec2(0.13, 0.37);
+            dvec2 pf2_d = dvec2(pf_d.x * 0.7986 - pf_d.y * 0.6018, pf_d.x * 0.6018 + pf_d.y * 0.7986);
+            s_uv2_c = vec2(fract(pf2_d / 3000.0)) + vec2(0.61, 0.29);
+            dvec2 pf3_d = dvec2(pf_d.x * 0.2924 - pf_d.y * 0.9563, pf_d.x * 0.9563 + pf_d.y * 0.2924);
+            s_uv3_c = vec2(fract(pf3_d / 350.0)) + vec2(0.41, 0.83);
+
+            if (pc.deform_mode == 7u && spc.body_id == 0u) {
+                uint nc = min(uint(round(bb.header.z)), 24u);
+                if (nc > 0u) {
+                    float half_ang = float((27.72 * double(vox_step)) / R_c_d);
+                    uint cnt = 0u;
+                    float cpad_m = 0.0;
+                    float sub_cpad_m = 0.0;
+                    for (uint ci = 0u; ci < nc && cnt < 24u; ++ci) {
+                        vec4 cd = bb.crater_dir_r[ci];
+                        if (length(N_c - cd.xyz) <= cd.w * 2.60 + half_ang * 1.35) {
+                            s_hit_craters[cnt] = ci;
+                            float c_amp_m = (bb.crater_info[ci].x * 1.15 + bb.crater_info[ci].w * 1.75) * scale_eff;
+                            cpad_m += c_amp_m;
+                            float r_k = min(1.0, (half_ang * 1.45) / max(cd.w, 1e-5));
+                            sub_cpad_m += c_amp_m * (r_k * r_k * 0.90 + r_k * 0.06);
+                            cnt++;
+                        }
+                    }
+                    s_hit_count = cnt;
+                    s_crater_pad = cpad_m;
+                    s_sub_crater_pad = sub_cpad_m;
+                }
+            }
+        } else {
+            // Legacy normalized path (single-LOD dense mode, meteorites, plates, deep-space 1-chunk spheres)
+            s_det_a1 = 0.0;
+            s_det_a2 = 0.0;
+            s_det_a3 = 0.0;
+            if (spc.lod_mode != 0u && !b.is_plate) {
+                vec3 ddx = model_delta_to_body_vox(vec3(vox_step, 0.0, 0.0), b, spc.body_id) / scale_eff;
+                vec3 ddy = model_delta_to_body_vox(vec3(0.0, vox_step, 0.0), b, spc.body_id) / scale_eff;
+                vec3 ddz = model_delta_to_body_vox(vec3(0.0, 0.0, vox_step), b, spc.body_id) / scale_eff;
+                s_dp_dx = ddx;
+                s_dp_dy = ddy;
+                s_dp_dz = ddz;
+                s_p000 = vec3(Pc_vox_d / eff_scale_d) - (ddx + ddy + ddz) * 15.5;
+            } else {
+                vec3 p000 = voxel_origin_off_to_body_local(origin_vox, vec3(0.5 * vox_step), b, spc.body_id);
+                s_p000 = p000;
+                s_dp_dx = voxel_delta_to_body_local(vec3(vox_step, 0.0, 0.0), b, spc.body_id);
+                s_dp_dy = voxel_delta_to_body_local(vec3(0.0, vox_step, 0.0), b, spc.body_id);
+                s_dp_dz = voxel_delta_to_body_local(vec3(0.0, 0.0, vox_step), b, spc.body_id);
+            }
+        }
     }
     barrier();
 
@@ -162,10 +404,15 @@ void main() {
 
     vec3 dp_dy = s_dp_dy;
     float inv_scale = s_inv_scale;
-    float col_pad = (has_cliff ? 16.0 : 8.0) * inv_scale;
+    float col_pad_base = ((has_cliff || s_det_a1 > 0.0) ? 16.0 : 8.0) * inv_scale;
+    float col_pad = col_pad_base + s_sub_crater_pad;
+    float fast_pad_extra = s_crater_pad + (s_det_a1 + s_det_a2 + s_det_a3) * 1.15;
     float shell_thick = 1.15 * inv_scale;
     bool hollow = (pc.solid_mode == 0u);
     bool is_plate = (s_is_plate != 0u);
+    bool is_meteor = (s_is_meteor != 0u);
+    uint meteor_shape = s_meteor_shape;
+    float meteor_seed = s_meteor_seed;
     int target_plate = s_target_plate;
     float plate_base_r = s_base_r;
 
@@ -187,7 +434,15 @@ void main() {
         vec3 p_y0 = s_p000 + s_dp_dx * float(lx) + s_dp_dz * float(lz);
         uint mask = 0u;
 
-        if (is_plate) {
+        if (is_meteor) {
+            vec3 py = p_y0;
+            for (uint ly = 0u; ly < 32u; ++ly) {
+                if (dot(py, py) <= 2.76 && eval_meteorite_sdf(py, meteor_shape, meteor_seed) <= 0.0) {
+                    mask |= (1u << ly);
+                }
+                py += dp_dy;
+            }
+        } else if (is_plate) {
             // Fast 1-TEX Voronoi + 1-TEX cratered top height for detached tectonic crust plates!
             for (uint ly = 0u; ly < 32u; ++ly) {
                 vec3 py = p_y0 + dp_dy * float(ly);
@@ -204,59 +459,208 @@ void main() {
                     mask |= (1u << ly);
                 }
             }
-        } else {
-            // Fast 2-endpoint TEX skip (~70% of columns exit in 2 TEX ops!)
-            vec3 p31 = p_y0 + dp_dy * 31.0;
-            float sd0  = length(p_y0) - sample_live_r(p_y0);
-            float sd31 = length(p31)  - sample_live_r(p31);
+        } else if (s_use_f64_meters != 0u) {
+            // Exact f64-anchored meter-space voxelization: 1m precision even on Ø1.39B Sun or Ø100B star!
+            vec3 N_c = s_nc;
+            float inv_R_c = s_inv_rc;
+            float hc = s_hc_vox;
+            float rbc = s_rbase_c;
+            float es = s_eff_scale;
 
-            if (!hollow && sd0 < -col_pad && sd31 < -col_pad) {
+            vec3 dp0 = p_y0;
+            vec3 dp31 = p_y0 + dp_dy * 31.0;
+            vec3 u0 = normalize(N_c + dp0 * inv_R_c);
+            vec3 u31 = normalize(N_c + dp31 * inv_R_c);
+            float sdb0 = (hc + exact_sphere_dh(N_c, dp0, inv_R_c)) - (sample_base_r(u0) - rbc) * es;
+            float sdb31 = (hc + exact_sphere_dh(N_c, dp31, inv_R_c)) - (sample_base_r(u31) - rbc) * es;
+
+            float col_base_m = ((has_cliff || s_det_a1 > 0.0) ? 16.0 : 8.0) * vox_step;
+            float fast_pad_m = col_base_m + s_crater_pad + (s_det_a1 + s_det_a2 + s_det_a3) * 1.15;
+            float col_pad_m = col_base_m + s_sub_crater_pad;
+
+            if (!hollow && sdb0 < -fast_pad_m && sdb31 < -fast_pad_m) {
                 mask = 0xFFFFFFFFu;
-            } else if (sd0 > col_pad && sd31 > col_pad) {
+            } else if (sdb0 > fast_pad_m && sdb31 > fast_pad_m) {
                 mask = 0u;
-            } else if (hollow && sd0 < -col_pad && sd31 < -col_pad) {
+            } else if (hollow && sdb0 < -fast_pad_m && sdb31 < -fast_pad_m) {
                 mask = 0u;
-            } else if (!hollow) {
-                bool in0 = (sd0 <= 0.0);
-                bool in31 = (sd31 <= 0.0);
-                if (in0 != in31 && !has_cliff) {
-                    // Single surface crossing: exact 5-step binary search (5 TEX ops instead of 32!)
-                    uint a = 0u;
-                    uint e = 31u;
-                    for (int it = 0; it < 5; ++it) {
-                        uint mid = (a + e) >> 1u;
-                        vec3 pm = p_y0 + dp_dy * float(mid);
-                        float rsm = sample_live_r(pm);
-                        bool in_m = (dot(pm, pm) <= rsm * rsm);
-                        if (in_m == in0) {
-                            a = mid;
-                        } else {
-                            e = mid;
+            } else {
+                float dtex0 = sample_detail_meters(u0, dp0);
+                float dtex31 = sample_detail_meters(u31, dp31);
+                float det0 = dtex0 + ((s_hit_count > 0u) ? sample_bombard_craters(u0) * es : 0.0);
+                float det31 = dtex31 + ((s_hit_count > 0u) ? sample_bombard_craters(u31) * es : 0.0);
+                float sd0 = sdb0 - det0;
+                float sd31 = sdb31 - det31;
+
+                if (!hollow && sd0 < -col_pad_m && sd31 < -col_pad_m) {
+                    mask = 0xFFFFFFFFu;
+                } else if (sd0 > col_pad_m && sd31 > col_pad_m) {
+                    mask = 0u;
+                } else if (hollow && sd0 < -col_pad_m && sd31 < -col_pad_m) {
+                    mask = 0u;
+                } else if (!hollow) {
+                    bool in0 = (sd0 <= 0.0);
+                    bool in31 = (sd31 <= 0.0);
+                    if (in0 != in31 && !has_cliff) {
+                        uint a = 0u;
+                        uint e = 31u;
+                        for (int it = 0; it < 5; ++it) {
+                            uint mid = (a + e) >> 1u;
+                            float t_m = float(mid) * (1.0 / 31.0);
+                            vec3 dpm = dp0 + dp_dy * float(mid);
+                            vec3 um = normalize(N_c + dpm * inv_R_c);
+                            float h_m = hc + exact_sphere_dh(N_c, dpm, inv_R_c);
+                            float s_m = (sample_base_r(um) - rbc) * es + mix(det0, det31, t_m);
+                            bool in_m = (h_m <= s_m);
+                            if (in_m == in0) {
+                                a = mid;
+                            } else {
+                                e = mid;
+                            }
+                        }
+                        uint first_s = in0 ? 0u : e;
+                        uint last_s  = in0 ? a  : 31u;
+                        uint cnt = last_s - first_s + 1u;
+                        mask = (cnt >= 32u) ? 0xFFFFFFFFu : (((1u << cnt) - 1u) << first_s);
+                    } else {
+                        vec3 dpy = dp0;
+                        bool has_det_tex = (s_det_a1 > 0.0 || s_det_a2 > 0.0 || s_det_a3 > 0.0);
+                        bool exact_craters = (s_hit_count > 0u && has_cliff);
+                        for (uint ly = 0u; ly < 32u; ++ly) {
+                            float t_y = float(ly) * (1.0 / 31.0);
+                            vec3 uy = normalize(N_c + dpy * inv_R_c);
+                            float h_y = hc + exact_sphere_dh(N_c, dpy, inv_R_c);
+                            float s_y = (sample_base_r(uy) - rbc) * es;
+                            if (s_det_a3 > 0.0 || exact_craters) {
+                                if (has_det_tex) {
+                                    s_y += (s_det_a3 > 0.0)
+                                        ? sample_detail_meters(uy, dpy)
+                                        : mix(dtex0, dtex31, t_y);
+                                }
+                                if (exact_craters) {
+                                    s_y += sample_bombard_craters(uy) * es;
+                                } else if (s_hit_count > 0u) {
+                                    s_y += mix(det0 - dtex0, det31 - dtex31, t_y);
+                                }
+                            } else if (has_det_tex || s_hit_count > 0u) {
+                                s_y += mix(det0, det31, t_y);
+                            }
+                            if (h_y <= s_y) {
+                                mask |= (1u << ly);
+                            }
+                            dpy += dp_dy;
                         }
                     }
-                    uint first_s = in0 ? 0u : e;
-                    uint last_s  = in0 ? a  : 31u;
-                    uint cnt = last_s - first_s + 1u;
-                    mask = (cnt >= 32u) ? 0xFFFFFFFFu : (((1u << cnt) - 1u) << first_s);
                 } else {
-                    // Grazing rim or canyon cliff: exact 1x1x1 voxel loop (1 TEX + 1 dot per voxel)
+                    vec3 dpy = dp0;
+                    float sth = 1.15 * vox_step;
+                    for (uint ly = 0u; ly < 32u; ++ly) {
+                        vec3 uy = normalize(N_c + dpy * inv_R_c);
+                        float h_y = hc + exact_sphere_dh(N_c, dpy, inv_R_c);
+                        float s_y = (sample_base_r(uy) - rbc) * es
+                                  + sample_detail_meters(uy, dpy)
+                                  + ((s_hit_count > 0u) ? sample_bombard_craters(uy) * es : 0.0);
+                        if (abs(h_y - s_y) <= sth) {
+                            mask |= (1u << ly);
+                        }
+                        dpy += dp_dy;
+                    }
+                }
+            }
+        } else {
+            // Ultra-fast 2-stage skip: test cheap 1-TEX base cubemap FIRST before touching detail_tex!
+            vec3 p31 = p_y0 + dp_dy * 31.0;
+            float rb0 = sample_base_r(p_y0);
+            float rb31 = sample_base_r(p31);
+            float fast_pad = col_pad_base + fast_pad_extra;
+            float sdb0 = length(p_y0) - rb0;
+            float sdb31 = length(p31) - rb31;
+
+            if (!hollow && sdb0 < -fast_pad && sdb31 < -fast_pad) {
+                mask = 0xFFFFFFFFu;
+            } else if (sdb0 > fast_pad && sdb31 > fast_pad) {
+                mask = 0u;
+            } else if (hollow && sdb0 < -fast_pad && sdb31 < -fast_pad) {
+                mask = 0u;
+            } else {
+                // Only thin surface columns evaluate the 3-cascade detail displacement material (at endpoints 0 & 31)!
+                vec3 u0 = normalize(p_y0 + vec3(1e-7));
+                vec3 u31 = normalize(p31 + vec3(1e-7));
+                float dtex0 = sample_detail_tex(u0);
+                float dtex31 = sample_detail_tex(u31);
+                float det0 = dtex0 + ((s_hit_count > 0u) ? sample_bombard_craters(u0) : 0.0);
+                float det31 = dtex31 + ((s_hit_count > 0u) ? sample_bombard_craters(u31) : 0.0);
+                float sd0 = sdb0 - det0;
+                float sd31 = sdb31 - det31;
+
+                if (!hollow && sd0 < -col_pad && sd31 < -col_pad) {
+                    mask = 0xFFFFFFFFu;
+                } else if (sd0 > col_pad && sd31 > col_pad) {
+                    mask = 0u;
+                } else if (hollow && sd0 < -col_pad && sd31 < -col_pad) {
+                    mask = 0u;
+                } else if (!hollow) {
+                    bool in0 = (sd0 <= 0.0);
+                    bool in31 = (sd31 <= 0.0);
+                    if (in0 != in31 && !has_cliff) {
+                        // Single surface crossing on fine chunks (chunk_ang <= 0.14 * crater_r):
+                        // det0..det31 varies smoothly (<1mm chord error!) -> 5 base TEX ops, ZERO crater trig!
+                        uint a = 0u;
+                        uint e = 31u;
+                        for (int it = 0; it < 5; ++it) {
+                            uint mid = (a + e) >> 1u;
+                            float t_m = float(mid) * (1.0 / 31.0);
+                            vec3 pm = p_y0 + dp_dy * float(mid);
+                            float rsm = sample_base_r(pm) + mix(det0, det31, t_m);
+                            bool in_m = (dot(pm, pm) <= rsm * rsm);
+                            if (in_m == in0) {
+                                a = mid;
+                            } else {
+                                e = mid;
+                            }
+                        }
+                        uint first_s = in0 ? 0u : e;
+                        uint last_s  = in0 ? a  : 31u;
+                        uint cnt = last_s - first_s + 1u;
+                        mask = (cnt >= 32u) ? 0xFFFFFFFFu : (((1u << cnt) - 1u) << first_s);
+                    } else {
+                        // Grazing rim, canyon cliff, or coarse crater chunk: exact 1x1x1 voxel loop!
+                        vec3 py = p_y0;
+                        bool has_det_tex = (s_det_a1 > 0.0 || s_det_a2 > 0.0 || s_det_a3 > 0.0);
+                        bool exact_craters = (s_hit_count > 0u && has_cliff);
+                        for (uint ly = 0u; ly < 32u; ++ly) {
+                            float t_y = float(ly) * (1.0 / 31.0);
+                            float rs = sample_base_r(py);
+                            if (s_det_a3 > 0.0 || exact_craters) {
+                                vec3 uy = normalize(py + vec3(1e-7));
+                                if (has_det_tex) {
+                                    rs += (s_det_a3 > 0.0)
+                                        ? sample_detail_tex(uy)
+                                        : mix(dtex0, dtex31, t_y);
+                                }
+                                if (exact_craters) {
+                                    rs += sample_bombard_craters(uy);
+                                } else if (s_hit_count > 0u) {
+                                    rs += mix(det0 - dtex0, det31 - dtex31, t_y);
+                                }
+                            } else if (has_det_tex || s_hit_count > 0u) {
+                                rs += mix(det0, det31, t_y);
+                            }
+                            if (dot(py, py) <= rs * rs) {
+                                mask |= (1u << ly);
+                            }
+                            py += dp_dy;
+                        }
+                    }
+                } else {
                     vec3 py = p_y0;
                     for (uint ly = 0u; ly < 32u; ++ly) {
                         float rs = sample_live_r(py);
-                        if (dot(py, py) <= rs * rs) {
+                        if (abs(length(py) - rs) <= shell_thick) {
                             mask |= (1u << ly);
                         }
                         py += dp_dy;
                     }
-                }
-            } else {
-                vec3 py = p_y0;
-                for (uint ly = 0u; ly < 32u; ++ly) {
-                    float rs = sample_live_r(py);
-                    if (abs(length(py) - rs) <= shell_thick) {
-                        mask |= (1u << ly);
-                    }
-                    py += dp_dy;
                 }
             }
         }
@@ -276,11 +680,12 @@ void main() {
 
     if (lid == 0u) {
         uint cur_pt = page_table[vidx];
+        uint meta_w = 1u | (lod << 8u);
         if (s_any_zero == 0u && cur_pt == 0xFFFFFFFFu) {
             page_table[vidx] = 0xFFFFFFFEu;
             uint si = atomicAdd(counters[2], 1u);
             if (si < pc.max_solid_slots) {
-                solid_list[si] = uvec4(cx, cy, cz, 1u);
+                solid_list[si] = uvec4(store_c, meta_w);
             }
             uint prev_lo = atomicAdd(counters[4], 32768u);
             if (prev_lo + 32768u < prev_lo) {
@@ -289,15 +694,21 @@ void main() {
             s_slot = 0xFFFFFFFEu;
             s_was_existing = 0u;
         } else if (cur_pt < pc.max_pool_slots) {
-            pool_coords[cur_pt] = uvec4(cx, cy, cz, 1u);
+            pool_coords[cur_pt] = uvec4(store_c, meta_w);
             s_slot = cur_pt;
             s_was_existing = 1u;
         } else if (cur_pt == 0xFFFFFFFFu) {
-            uint slot = atomicAdd(counters[0], 1u);
+            uint slot;
+            uint h = atomicAdd(counters[200], 1u);
+            if (h < counters[202]) {
+                slot = free_slots[h % pc.max_pool_slots];
+            } else {
+                slot = atomicAdd(counters[0], 1u);
+            }
             if (slot < pc.max_pool_slots) {
                 page_table[vidx] = slot;
-                pool_coords[slot] = uvec4(cx, cy, cz, 1u);
-                chunk_positions[slot] = vec4(float(cx * 32u), float(cy * 32u), float(cz * 32u), 0.0);
+                pool_coords[slot] = uvec4(store_c, meta_w);
+                chunk_positions[slot] = vec4(origin_vox, (spc.lod_mode != 0u) ? vox_step : 0.0);
                 atomicAdd(counters[6], 1u);
                 s_slot = slot;
             } else {
@@ -344,6 +755,11 @@ void main() {
     if (lid == 0u) {
         uint total_new = s_warp_vox[0] + s_warp_vox[1] + s_warp_vox[2] + s_warp_vox[3]
                        + s_warp_vox[4] + s_warp_vox[5] + s_warp_vox[6] + s_warp_vox[7];
+        if (s_was_existing == 0u) {
+            slot_vox_count[slot] = total_new;
+        } else {
+            slot_vox_count[slot] += total_new;
+        }
         if (total_new > 0u) {
             uint prev_lo = atomicAdd(counters[4], total_new);
             if (prev_lo + total_new < prev_lo) {

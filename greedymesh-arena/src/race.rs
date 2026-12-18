@@ -422,7 +422,7 @@ impl RaceArena {
         let target = Vec3::new(center_x, 12.0, TRACK_LEN * 0.44);
         let dir = (target - pos).normalize();
 
-        camera.position = pos;
+        camera.set_position(pos);
         camera.pitch = dir.y.asin();
         camera.yaw = dir.z.atan2(dir.x);
         camera.speed = 180.0;
@@ -649,7 +649,7 @@ impl RaceArena {
     pub fn build_render_batches(&self, camera: &Camera, ao_enabled: bool) -> Vec<RenderBatch<'_>> {
         let view = camera.view_matrix().to_cols_array_2d();
         let projection = camera.projection_matrix().to_cols_array_2d();
-        let camera_pos = [camera.position.x, camera.position.y, camera.position.z, 0.0];
+        let (camera_pos, camera_pos_lo) = camera.pos_hi_lo();
 
         let mut lane_world_info = self.lane_dims.to_gpu();
         lane_world_info.ao_enabled = if ao_enabled { 1 } else { 0 };
@@ -668,6 +668,7 @@ impl RaceArena {
             camera_pos,
             tint_color: tint,
             clip_params: clip,
+            camera_pos_lo,
         };
 
         let n = self.racers.len();

@@ -33,7 +33,7 @@ LIVE OCEAN WAVES OPTIONS (unthrottled real-time full-world remesh every frame!):
 
 SPACE LUNAR VOXELIZER OPTIONS (animated space lunar scenes voxelized & greedy-meshed every frame!):
     --mesher <id>         Starting mesher id (Tab/M switches live at any time!)
-    --model <name>        moon | collision | sandbox (default: moon)
+    --model <name>        moon | collision | sandbox | bombard (default: moon)
     --obj <PATH>          Load any Wavefront .obj polygonal 3D model
     --rd <N>              XZ resolution in chunks (default: 8 => 256x192x256 voxels)
     --height <N>          Y resolution in chunks (default: 6)

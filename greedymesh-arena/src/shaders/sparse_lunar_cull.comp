@@ -13,6 +13,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform StagePC {
     uint body_id;
     uint stage;
+    uint lod_mode; // 0 = uniform single-LOD, 1 = GPU Clipmap Multi-LOD
 } spc;
 
 layout(std430, set = 0, binding = 0) buffer PageTable {
@@ -39,6 +40,7 @@ layout(std430, set = 0, binding = 7) writeonly buffer LunarShellList {
 layout(set = 0, binding = 8) uniform samplerCube live_rad_cube_a;
 layout(set = 0, binding = 11) uniform samplerCube live_rad_cube_b;
 layout(set = 0, binding = 12) uniform samplerCube base_voro_cube_a;
+layout(set = 0, binding = 15) uniform sampler2D lunar_detail_tex;
 
 layout(std140, set = 0, binding = 9) uniform LunarParams {
     mat4 model_to_voxel;
@@ -55,6 +57,12 @@ layout(std140, set = 0, binding = 9) uniform LunarParams {
     uint max_solid_slots;
     uint max_shell_slots;
     uint solid_mode;
+    vec4 cam_pos_frustum;
+    vec4 frustum_left;
+    vec4 frustum_right;
+    vec4 frustum_bottom;
+    vec4 frustum_top;
+    vec4 frustum_near;
 } pc;
 
 layout(std140, set = 0, binding = 10) uniform SandboxData {
@@ -82,7 +90,33 @@ layout(std140, set = 0, binding = 10) uniform SandboxData {
     vec4 burst_vel_b[4];
 } sb;
 
+layout(std140, set = 0, binding = 14) uniform BombardData {
+    vec4 header;
+    vec4 body_pos_r[16];
+    vec4 body_quat[16];
+    vec4 body_meta[16];
+    vec4 crater_dir_r[24];
+    vec4 crater_info[24];
+} bb;
+
+layout(std140, set = 0, binding = 16) uniform DeltaData {
+    ivec4 old_min_mod[16];
+    ivec4 delta_c[16];
+    uvec4 dirty_boxes[64];
+    uvec4 header; // .x = delta_mode (0=full frustum, 1=full 360 persist, 2=toroidal delta), .y = box_count
+} dp;
+
+#define HAS_BOMBARD_DATA
+#define HAS_SPC_LOD
 #include "lunar_surface.glsl"
+
+double read_pt_f64(uint idx) {
+    return packDouble2x32(uvec2(page_table[idx], page_table[idx + 1u]));
+}
+
+dvec3 read_pt_dvec3(uint idx) {
+    return dvec3(read_pt_f64(idx), read_pt_f64(idx + 2u), read_pt_f64(idx + 4u));
+}
 
 void add_voxels64(uint delta) {
     if (delta == 0u) return;
@@ -98,6 +132,25 @@ float sample_live_r(vec3 dir, uint body_id) {
         : textureLod(live_rad_cube_b, dir, 0.0).r;
 }
 
+float sample_detail_cull(vec3 u, float a1, float a2) {
+    vec3 a = abs(u);
+    float m1 = max(a.x, max(a.y, a.z));
+    float m2 = a.x + a.y + a.z - m1 - min(a.x, min(a.y, a.z));
+    float ew = clamp((0.996 - m2 / max(m1, 1e-6)) * 28.0, 0.0, 1.0);
+    vec2 uv = (a.x >= a.y && a.x >= a.z) ? (u.zy / max(a.x, 1e-6))
+            : (a.y >= a.z)               ? (u.xz / max(a.y, 1e-6))
+                                         : (u.xy / max(a.z, 1e-6));
+    float dh = 0.0;
+    if (a1 > 0.0) {
+        dh += textureLod(lunar_detail_tex, uv * 55.0 + vec2(0.13, 0.37), 0.0).r * a1;
+    }
+    if (a2 > 0.0) {
+        vec2 uv2 = vec2(uv.x * 0.7986 - uv.y * 0.6018, uv.x * 0.6018 + uv.y * 0.7986);
+        dh += textureLod(lunar_detail_tex, uv2 * 460.0 + vec2(0.61, 0.29), 0.0).r * a2;
+    }
+    return dh * ew;
+}
+
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     LunarBodyInfo b = get_lunar_body_info(spc.body_id);
@@ -106,9 +159,65 @@ void main() {
         if (gid == 0u) {
             counters[22] = 0u;
             if (!b.is_active) {
-                counters[19] = 0u;
-                counters[20] = 0u;
-                counters[21] = 0u;
+                if (spc.lod_mode != 0u && dp.header.x == 2u) {
+                // Incremental Toroidal Dirty-Ring Stage 0: intersect ONLY the CPU-generated disjoint dirty boxes
+                // with this body's exact f64 AABB -> 0 workgroups for untouched LODs!
+                uint clip_dim = page_table[1];
+                uint base_lod = page_table[3];
+                int max_local = int(clip_dim) - 1;
+                uint nbox = min(dp.header.y, 64u);
+                uint total_cull = 0u;
+                dmat3 rot_d = transpose(model_inv_rot_d());
+                for (uint bi = 0u; bi < nbox; ++bi) {
+                    uvec4 db = dp.dirty_boxes[bi];
+                    uint bx0 = db.x & 255u;
+                    uint by0 = (db.x >> 8u) & 255u;
+                    uint bz0 = (db.x >> 16u) & 255u;
+                    uint L = (db.x >> 24u) & 31u;
+                    ivec3 blo = ivec3(int(bx0), int(by0), int(bz0));
+                    ivec3 bhi = blo + ivec3(int(db.y) - 1, int(db.z) - 1, int(db.w) - 1);
+
+                    uint hd = 132u + L * 8u;
+                    dvec3 lod_to_model_d = read_pt_dvec3(hd);
+                    double scale_vox_d = read_pt_f64(hd + 6u);
+                    dvec3 body_c_d = rot_d * (dvec3(b.bound_center_model) * scale_vox_d);
+                    double r_vox_d = double(b.bound_r_model) * scale_vox_d + 3.0;
+                    double cw_d = double(exp2(float(5u + base_lod + L)));
+                    dvec3 rlo_d = clamp(floor((body_c_d - dvec3(r_vox_d) - lod_to_model_d) / cw_d), dvec3(-1000000.0), dvec3(1000000.0));
+                    dvec3 rhi_d = clamp(floor((body_c_d + dvec3(r_vox_d) - lod_to_model_d) / cw_d), dvec3(-1000000.0), dvec3(1000000.0));
+                    ivec3 lo = max(max(ivec3(rlo_d), blo), ivec3(0));
+                    ivec3 hi = min(min(ivec3(rhi_d), bhi), ivec3(max_local));
+
+                    uint lx0 = 0u, ly0 = 0u, lz0 = 0u;
+                    uint nx = 0u, ny = 0u, nz = 0u;
+                    if (hi.x >= lo.x && hi.y >= lo.y && hi.z >= lo.z) {
+                        lx0 = uint(lo.x);
+                        ly0 = uint(lo.y);
+                        lz0 = uint(lo.z);
+                        nx = uint(hi.x - lo.x + 1);
+                        ny = uint(hi.y - lo.y + 1);
+                        nz = uint(hi.z - lo.z + 1);
+                    }
+                    uint cb = 256u + bi * 3u;
+                    counters[cb + 0u] = lx0 | (ly0 << 8u) | (lz0 << 16u) | (L << 24u);
+                    counters[cb + 1u] = nx | (ny << 8u) | (nz << 16u);
+                    total_cull += nx * ny * nz;
+                    counters[cb + 2u] = total_cull;
+                }
+                counters[205] = nbox;
+                counters[206] = total_cull;
+                indirect[12] = (total_cull + 255u) / 256u;
+                indirect[13] = 1u;
+                indirect[14] = 1u;
+            } else if (spc.lod_mode != 0u) {
+                    for (uint L = 0u; L < 16u; ++L) {
+                        counters[24u + L * 7u + 6u] = 0u;
+                    }
+                } else {
+                    counters[19] = 0u;
+                    counters[20] = 0u;
+                    counters[21] = 0u;
+                }
                 indirect[12] = 0u;
                 indirect[13] = 1u;
                 indirect[14] = 1u;
@@ -118,28 +227,124 @@ void main() {
             vec3 c_vox = (pc.model_to_voxel * vec4(b.bound_center_model, 1.0)).xyz;
             float r_vox = b.bound_r_model * world_scale + 3.0;
 
-            int min_cx = clamp(int(floor((c_vox.x - r_vox) / 32.0)), 0, int(pc.size_x) - 1);
-            int max_cx = clamp(int(floor((c_vox.x + r_vox) / 32.0)), 0, int(pc.size_x) - 1);
-            int min_cy = clamp(int(floor((c_vox.y - r_vox) / 32.0)), 0, int(pc.size_y) - 1);
-            int max_cy = clamp(int(floor((c_vox.y + r_vox) / 32.0)), 0, int(pc.size_y) - 1);
-            int min_cz = clamp(int(floor((c_vox.z - r_vox) / 32.0)), 0, int(pc.size_z) - 1);
-            int max_cz = clamp(int(floor((c_vox.z + r_vox) / 32.0)), 0, int(pc.size_z) - 1);
+            if (spc.lod_mode != 0u && dp.header.x == 2u) {
+                // Incremental Toroidal Dirty-Ring Stage 0: intersect ONLY the CPU-generated disjoint dirty boxes
+                // with this body's exact f64 AABB -> 0 workgroups for untouched LODs!
+                uint clip_dim = page_table[1];
+                uint base_lod = page_table[3];
+                int max_local = int(clip_dim) - 1;
+                uint nbox = min(dp.header.y, 64u);
+                uint total_cull = 0u;
+                dmat3 rot_d = transpose(model_inv_rot_d());
+                for (uint bi = 0u; bi < nbox; ++bi) {
+                    uvec4 db = dp.dirty_boxes[bi];
+                    uint bx0 = db.x & 255u;
+                    uint by0 = (db.x >> 8u) & 255u;
+                    uint bz0 = (db.x >> 16u) & 255u;
+                    uint L = (db.x >> 24u) & 31u;
+                    ivec3 blo = ivec3(int(bx0), int(by0), int(bz0));
+                    ivec3 bhi = blo + ivec3(int(db.y) - 1, int(db.z) - 1, int(db.w) - 1);
 
-            uint nx = (max_cx >= min_cx) ? uint(max_cx - min_cx + 1) : 0u;
-            uint ny = (max_cy >= min_cy) ? uint(max_cy - min_cy + 1) : 0u;
-            uint nz = (max_cz >= min_cz) ? uint(max_cz - min_cz + 1) : 0u;
+                    uint hd = 132u + L * 8u;
+                    dvec3 lod_to_model_d = read_pt_dvec3(hd);
+                    double scale_vox_d = read_pt_f64(hd + 6u);
+                    dvec3 body_c_d = rot_d * (dvec3(b.bound_center_model) * scale_vox_d);
+                    double r_vox_d = double(b.bound_r_model) * scale_vox_d + 3.0;
+                    double cw_d = double(exp2(float(5u + base_lod + L)));
+                    dvec3 rlo_d = clamp(floor((body_c_d - dvec3(r_vox_d) - lod_to_model_d) / cw_d), dvec3(-1000000.0), dvec3(1000000.0));
+                    dvec3 rhi_d = clamp(floor((body_c_d + dvec3(r_vox_d) - lod_to_model_d) / cw_d), dvec3(-1000000.0), dvec3(1000000.0));
+                    ivec3 lo = max(max(ivec3(rlo_d), blo), ivec3(0));
+                    ivec3 hi = min(min(ivec3(rhi_d), bhi), ivec3(max_local));
 
-            counters[16] = uint(min_cx);
-            counters[17] = uint(min_cy);
-            counters[18] = uint(min_cz);
-            counters[19] = nx;
-            counters[20] = ny;
-            counters[21] = nz;
+                    uint lx0 = 0u, ly0 = 0u, lz0 = 0u;
+                    uint nx = 0u, ny = 0u, nz = 0u;
+                    if (hi.x >= lo.x && hi.y >= lo.y && hi.z >= lo.z) {
+                        lx0 = uint(lo.x);
+                        ly0 = uint(lo.y);
+                        lz0 = uint(lo.z);
+                        nx = uint(hi.x - lo.x + 1);
+                        ny = uint(hi.y - lo.y + 1);
+                        nz = uint(hi.z - lo.z + 1);
+                    }
+                    uint cb = 256u + bi * 3u;
+                    counters[cb + 0u] = lx0 | (ly0 << 8u) | (lz0 << 16u) | (L << 24u);
+                    counters[cb + 1u] = nx | (ny << 8u) | (nz << 16u);
+                    total_cull += nx * ny * nz;
+                    counters[cb + 2u] = total_cull;
+                }
+                counters[205] = nbox;
+                counters[206] = total_cull;
+                indirect[12] = (total_cull + 255u) / 256u;
+                indirect[13] = 1u;
+                indirect[14] = 1u;
+            } else if (spc.lod_mode != 0u) {
+                uint clip_dim = page_table[1];
+                uint base_lod = page_table[3];
+                int max_local = int(clip_dim) - 1;
+                uint total_cull = 0u;
+                dmat3 rot_d = transpose(model_inv_rot_d());
+                for (uint L = 0u; L < 16u; ++L) {
+                    uint hd = 132u + L * 8u;
+                    dvec3 lod_to_model_d = read_pt_dvec3(hd);
+                    double scale_vox_d = read_pt_f64(hd + 6u);
+                    dvec3 body_c_d = rot_d * (dvec3(b.bound_center_model) * scale_vox_d);
+                    double r_vox_d = double(b.bound_r_model) * scale_vox_d + 3.0;
+                    double cw_d = double(exp2(float(5u + base_lod + L)));
+                    dvec3 rlo_d = clamp(floor((body_c_d - dvec3(r_vox_d) - lod_to_model_d) / cw_d), dvec3(-1000000.0), dvec3(1000000.0));
+                    dvec3 rhi_d = clamp(floor((body_c_d + dvec3(r_vox_d) - lod_to_model_d) / cw_d), dvec3(-1000000.0), dvec3(1000000.0));
+                    ivec3 raw_lo = ivec3(rlo_d);
+                    ivec3 raw_hi = ivec3(rhi_d);
+                    uint lx0 = 0u, ly0 = 0u, lz0 = 0u;
+                    uint nx = 0u, ny = 0u, nz = 0u;
+                    if (raw_hi.x >= 0 && raw_lo.x <= max_local &&
+                        raw_hi.y >= 0 && raw_lo.y <= max_local &&
+                        raw_hi.z >= 0 && raw_lo.z <= max_local) {
+                        ivec3 lo = max(raw_lo, ivec3(0));
+                        ivec3 hi = min(raw_hi, ivec3(max_local));
+                        lx0 = uint(lo.x);
+                        ly0 = uint(lo.y);
+                        lz0 = uint(lo.z);
+                        nx = uint(hi.x - lo.x + 1);
+                        ny = uint(hi.y - lo.y + 1);
+                        nz = uint(hi.z - lo.z + 1);
+                    }
+                    uint cb = 24u + L * 7u;
+                    counters[cb + 0u] = lx0;
+                    counters[cb + 1u] = ly0;
+                    counters[cb + 2u] = lz0;
+                    counters[cb + 3u] = nx;
+                    counters[cb + 4u] = ny;
+                    counters[cb + 5u] = nz;
+                    total_cull += nx * ny * nz;
+                    counters[cb + 6u] = total_cull;
+                }
+                indirect[12] = (total_cull + 255u) / 256u;
+                indirect[13] = 1u;
+                indirect[14] = 1u;
+            } else {
+                int min_cx = clamp(int(floor((c_vox.x - r_vox) / 32.0)), 0, int(pc.size_x) - 1);
+                int max_cx = clamp(int(floor((c_vox.x + r_vox) / 32.0)), 0, int(pc.size_x) - 1);
+                int min_cy = clamp(int(floor((c_vox.y - r_vox) / 32.0)), 0, int(pc.size_y) - 1);
+                int max_cy = clamp(int(floor((c_vox.y + r_vox) / 32.0)), 0, int(pc.size_y) - 1);
+                int min_cz = clamp(int(floor((c_vox.z - r_vox) / 32.0)), 0, int(pc.size_z) - 1);
+                int max_cz = clamp(int(floor((c_vox.z + r_vox) / 32.0)), 0, int(pc.size_z) - 1);
 
-            uint total = nx * ny * nz;
-            indirect[12] = (total + 255u) / 256u;
-            indirect[13] = 1u;
-            indirect[14] = 1u;
+                uint nx = (max_cx >= min_cx) ? uint(max_cx - min_cx + 1) : 0u;
+                uint ny = (max_cy >= min_cy) ? uint(max_cy - min_cy + 1) : 0u;
+                uint nz = (max_cz >= min_cz) ? uint(max_cz - min_cz + 1) : 0u;
+
+                counters[16] = uint(min_cx);
+                counters[17] = uint(min_cy);
+                counters[18] = uint(min_cz);
+                counters[19] = nx;
+                counters[20] = ny;
+                counters[21] = nz;
+
+                uint total = nx * ny * nz;
+                indirect[12] = (total + 255u) / 256u;
+                indirect[13] = 1u;
+                indirect[14] = 1u;
+            }
         }
         return;
     }
@@ -154,39 +359,228 @@ void main() {
         return;
     }
 
-    uint nx = counters[19];
-    uint ny = counters[20];
-    uint nz = counters[21];
-    uint total = nx * ny * nz;
-    if (gid >= total || !b.is_active) {
+    if (!b.is_active) {
         return;
     }
 
-    uint lz = gid % nz;
-    uint tmp = gid / nz;
-    uint ly = tmp % ny;
-    uint lx = tmp / ny;
+    uint lod = 0u;
+    uint cx, cy, cz, vidx;
+    uvec3 store_c = uvec3(0u);
+    vec3 origin_vox;
+    float vox_step = 1.0;
 
-    uint cx = counters[16] + lx;
-    uint cy = counters[17] + ly;
-    uint cz = counters[18] + lz;
+    if (spc.lod_mode != 0u) {
+        if (dp.header.x == 2u) {
+            uint nbox = counters[205];
+            uint total_all = counters[206];
+            if (gid >= total_all || nbox == 0u) {
+                return;
+            }
+            uint prev_end = 0u;
+            uint sel = 0u;
+            for (uint bi = 0u; bi < nbox; ++bi) {
+                uint end_b = counters[256u + bi * 3u + 2u];
+                if (gid < end_b) {
+                    sel = bi;
+                    break;
+                }
+                prev_end = end_b;
+            }
+            uint cb = 256u + sel * 3u;
+            uint p0 = counters[cb + 0u];
+            uint p1 = counters[cb + 1u];
+            lod = (p0 >> 24u) & 31u;
+            uint ny = (p1 >> 8u) & 255u;
+            uint nz = (p1 >> 16u) & 255u;
+            uint local_gid = gid - prev_end;
+            uint lz = local_gid % nz;
+            uint tmp = local_gid / nz;
+            uint ly = tmp % ny;
+            uint lx = tmp / ny;
+            cx = (p0 & 255u) + lx;
+            cy = ((p0 >> 8u) & 255u) + ly;
+            cz = ((p0 >> 16u) & 255u) + lz;
+        } else {
+            uint total_all = counters[24u + 15u * 7u + 6u];
+            if (gid >= total_all) {
+                return;
+            }
+            uint prev_end = 0u;
+            for (uint L = 0u; L < 16u; ++L) {
+                uint end_l = counters[24u + L * 7u + 6u];
+                if (gid < end_l) {
+                    lod = L;
+                    break;
+                }
+                prev_end = end_l;
+            }
+            uint cb = 24u + lod * 7u;
+            uint local_gid = gid - prev_end;
+            uint ny = counters[cb + 4u];
+            uint nz = counters[cb + 5u];
+            uint lz = local_gid % nz;
+            uint tmp = local_gid / nz;
+            uint ly = tmp % ny;
+            uint lx = tmp / ny;
 
-    vec3 chunk_center_vox = (vec3(cx, cy, cz) + 0.5) * 32.0;
-    vec3 p_loc = voxel_to_body_local(chunk_center_vox, b, spc.body_id);
-    float dist_loc = length(p_loc);
+            cx = counters[cb + 0u] + lx;
+            cy = counters[cb + 1u] + ly;
+            cz = counters[cb + 2u] + lz;
+        }
 
-    float world_scale = max(length(pc.model_to_voxel[0].xyz), 1.0);
-    float scale_eff = max(world_scale * b.scale_model, 1e-4);
-    float half_diag = 27.72 / scale_eff;
+        uint clip_dim = page_table[1];
+        uint hb = 4u + lod * 4u;
 
-    // 1) Fast outer-sphere rejection
-    if (dist_loc - half_diag > b.r_outer) {
+        // Clipmap hole skip: uses CPU i64-precomputed relative `hole_min` (ZERO i32 overflow up to 1 light-year!)
+        if (lod > 0u) {
+            uint hh = 68u + lod * 4u;
+            ivec3 hole_min = ivec3(int(page_table[hh]), int(page_table[hh + 1u]), int(page_table[hh + 2u]));
+            ivec3 hole_max = hole_min + ivec3(int(clip_dim >> 1u));
+            ivec3 lc = ivec3(int(cx), int(cy), int(cz));
+            if (all(greaterThanEqual(lc, hole_min)) && all(lessThan(lc, hole_max))) {
+                return;
+            }
+        }
+
+        vec3 lod_orig_rel = uintBitsToFloat(uvec3(page_table[hb], page_table[hb + 1u], page_table[hb + 2u]));
+        uint pt_base = page_table[hb + 3u];
+        uint pm = page_table[68u + lod * 4u + 3u];
+        uvec3 min_mod = uvec3(pm & 127u, (pm >> 7u) & 127u, (pm >> 14u) & 127u);
+        uvec3 tc = (uvec3(cx, cy, cz) + min_mod) & 127u;
+        store_c = tc;
+        uint base_lod = page_table[3];
+        vidx = pt_base + (tc.x << 14u) + (tc.y << 7u) + tc.z;
+        vox_step = exp2(float(base_lod + lod));
+        origin_vox = lod_orig_rel + vec3(float(cx), float(cy), float(cz)) * (32.0 * vox_step);
+    } else {
+        uint nx = counters[19];
+        uint ny = counters[20];
+        uint nz = counters[21];
+        uint total = nx * ny * nz;
+        if (gid >= total) {
+            return;
+        }
+
+        uint lz = gid % nz;
+        uint tmp = gid / nz;
+        uint ly = tmp % ny;
+        uint lx = tmp / ny;
+
+        cx = counters[16] + lx;
+        cy = counters[17] + ly;
+        cz = counters[18] + lz;
+        store_c = uvec3(cx, cy, cz);
+        vidx = cx * (pc.size_y * pc.size_z) + cy * pc.size_z + cz;
+        origin_vox = vec3(float(cx * 32u), float(cy * 32u), float(cz * 32u));
+    }
+
+    // In delta update mode, skip chunks already cached in the toroidal clipmap!
+    if (spc.lod_mode != 0u && dp.header.x == 2u && page_table[vidx] != 0xFFFFFFFFu) {
         return;
     }
 
-    uint vidx = cx * (pc.size_y * pc.size_z) + cy * pc.size_z + cz;
+    vec3 chunk_center_vox = origin_vox + vec3(16.0 * vox_step);
+
+    // 0) Exact camera-relative 5-plane Frustum Culling (skipped in 360-deg Persistent Cache mode so
+    //    camera rotation hits the voxel cache at 0.00ms while sparse_greedy culls to the live frustum!)
+    if (spc.lod_mode != 0u && dp.header.x == 0u && pc.cam_pos_frustum.w > 0.5) {
+        vec3 rel = chunk_center_vox - pc.cam_pos_frustum.xyz;
+        // 2-chunk conservative margin (`62 * vox_step`) guarantees zero missing AO/greedy neighbors or popped rims!
+        float r_cull = 62.0 * vox_step;
+        if (dot(pc.frustum_near.xyz,   rel) < -r_cull * pc.frustum_near.w   ||
+            dot(pc.frustum_left.xyz,   rel) < -r_cull * pc.frustum_left.w   ||
+            dot(pc.frustum_right.xyz,  rel) < -r_cull * pc.frustum_right.w  ||
+            dot(pc.frustum_bottom.xyz, rel) < -r_cull * pc.frustum_bottom.w ||
+            dot(pc.frustum_top.xyz,    rel) < -r_cull * pc.frustum_top.w) {
+            return;
+        }
+    }
+
+    // Exact f64 body-local center (in meters) when Clipmap LOD is active -> zero f32 ULP limit up to 10^15 m!
+    double scale_vox_d = double(max(length(pc.model_to_voxel[0].xyz), 1.0));
+    double eff_scale_d = scale_vox_d * max(double(b.scale_model), 1e-7);
+    dvec3 Pc_vox_d = dvec3(0.0);
+    double R_c_d = 0.0;
+    vec3 p_loc;
+    float dist_loc;
+    float scale_eff;
+    float half_diag;
+
+    if (spc.lod_mode != 0u && !b.is_plate) {
+        uint hd = 132u + lod * 8u;
+        dvec3 lod_to_model_d = read_pt_dvec3(hd);
+        scale_vox_d = read_pt_f64(hd + 6u);
+        eff_scale_d = scale_vox_d * max(double(b.scale_model), 1e-7);
+        double vs_d = double(vox_step);
+        dvec3 vc_to_model_d = lod_to_model_d + (dvec3(double(cx), double(cy), double(cz)) * 32.0 + dvec3(16.0)) * vs_d;
+        Pc_vox_d = model_vox_to_body_vox_d(vc_to_model_d, scale_vox_d, b, spc.body_id);
+        R_c_d = length(Pc_vox_d);
+        p_loc = vec3(Pc_vox_d / eff_scale_d);
+        dist_loc = float(R_c_d / eff_scale_d);
+        scale_eff = float(eff_scale_d);
+        half_diag = float((27.72 * vs_d) / eff_scale_d);
+    } else {
+        p_loc = voxel_origin_off_to_body_local(origin_vox, vec3(16.0 * vox_step), b, spc.body_id);
+        dist_loc = length(p_loc);
+        scale_eff = float(eff_scale_d);
+        half_diag = (27.72 * vox_step) / scale_eff;
+    }
+
+    // 1) Fast outer-sphere rejection (in exact f64 meters when LOD active!)
+    if (spc.lod_mode != 0u && !b.is_plate) {
+        if (R_c_d - 27.72 * double(vox_step) > double(b.r_outer) * eff_scale_d) {
+            return;
+        }
+    } else if (dist_loc - half_diag > b.r_outer) {
+        return;
+    }
+
+    // 1a) Exact planetary Sphere-Horizon Culling using f64 camera-to-model vector (works at 10^15 m!)
+    if (spc.lod_mode != 0u && pc.cam_pos_frustum.w > 0.5 && !b.is_meteor && !b.is_plate && b.r_inner > 0.05) {
+        dvec3 cam_to_model_d = read_pt_dvec3(266u);
+        dvec3 cam_body_d = model_vox_to_body_vox_d(cam_to_model_d, scale_vox_d, b, spc.body_id);
+        double cam_r_d = length(cam_body_d);
+        double r_inner_d = double(b.r_inner) * eff_scale_d;
+        if (cam_r_d > r_inner_d * 1.002 && R_c_d > 30.5 * double(vox_step)) {
+            vec3 cam_dir = vec3(cam_body_d / cam_r_d);
+            vec3 chk_dir = vec3(Pc_vox_d / R_c_d);
+            double r_occ_d = r_inner_d * 0.992;
+            float a1 = acos(clamp(float(r_occ_d / cam_r_d), -1.0, 1.0));
+            float a2 = acos(clamp(float(r_occ_d / max(double(b.r_outer) * eff_scale_d + 34.7 * double(vox_step), r_occ_d)), -1.0, 1.0));
+            float ang_margin = (dp.header.x >= 1u) ? 0.085 : 0.04;
+            float max_ang = min(a1 + a2 + ang_margin, 3.14159);
+            if (dot(chk_dir, cam_dir) < cos(max_ang)) {
+                return;
+            }
+        }
+    }
+
     uint cur_pt = page_table[vidx];
     if (cur_pt == 0xFFFFFFFEu) {
+        return;
+    }
+
+    // 1b) Flying 1 km multi-shape voxel meteorite / ejecta culling (exact SDF chunk-sphere reject!)
+    if (b.is_meteor) {
+        float sd_c = eval_meteorite_sdf(p_loc, b.meteor_shape, b.meteor_seed);
+        float pad_m = half_diag * 1.48 + 0.04;
+        if (sd_c > pad_m) {
+            return;
+        }
+        bool solid_m = (sd_c < -pad_m);
+        if (solid_m && pc.solid_mode != 0u && cur_pt == 0xFFFFFFFFu) {
+            page_table[vidx] = 0xFFFFFFFEu;
+            uint si = atomicAdd(counters[2], 1u);
+            if (si < pc.max_solid_slots) {
+                solid_list[si] = uvec4(store_c, 1u | (lod << 8u));
+            }
+            add_voxels64(32768u);
+            return;
+        }
+        uint si = atomicAdd(counters[22], 1u);
+        if (si < pc.max_shell_slots) {
+            lunar_shell_list[si] = uvec4(cx, cy, cz, (solid_m ? 1u : 0u) | 2u | (lod << 8u));
+        }
         return;
     }
 
@@ -209,29 +603,170 @@ void main() {
         }
         uint si = atomicAdd(counters[22], 1u);
         if (si < pc.max_shell_slots) {
-            lunar_shell_list[si] = uvec4(cx, cy, cz, 2u);
+            lunar_shell_list[si] = uvec4(cx, cy, cz, 2u | (lod << 8u));
         }
         return;
     }
 
-    // 3) Guaranteed deep solid interior test
-    bool is_solid = (dist_loc + half_diag < b.r_inner);
+    // 3) Guaranteed deep solid interior test (exact f64 meters in LOD mode!)
+    bool is_solid = (spc.lod_mode != 0u && !b.is_plate)
+        ? (R_c_d + 27.72 * double(vox_step) < double(b.r_inner) * eff_scale_d)
+        : (dist_loc + half_diag < b.r_inner);
     bool is_empty = false;
     bool has_cliff = false;
 
     // 4) Exact 9-point (8 corners + center) hardware cubemap culling!
-    //    Reads the LIVE baked radius (already including ALL 1,200 craters + 3D canyons!) in 9 TEX ops!
-    if (!is_solid && dist_loc > half_diag * 1.02) {
-        vec3 c000 = vec3(float(cx * 32u) + 0.5, float(cy * 32u) + 0.5, float(cz * 32u) + 0.5);
-        vec3 p0 = voxel_to_body_local(c000, b, spc.body_id);
-        vec3 dx = voxel_to_body_local(c000 + vec3(31.0, 0.0, 0.0), b, spc.body_id) - p0;
-        vec3 dy = voxel_to_body_local(c000 + vec3(0.0, 31.0, 0.0), b, spc.body_id) - p0;
-        vec3 dz = voxel_to_body_local(c000 + vec3(0.0, 0.0, 31.0), b, spc.body_id) - p0;
+    //    In Clipmap LOD mode, evaluates signed distance in EXACT f64-anchored METERS -> 1m exact up to 10^15 m!
+    if (!is_solid && spc.lod_mode != 0u && R_c_d >= 64.0 * double(vox_step)) {
+        vec3 N_c = vec3(Pc_vox_d / R_c_d);
+        float inv_R_c = float(1.0 / R_c_d);
+        float r_base_c = sample_live_r(N_c, spc.body_id);
+        float h_c_vox = float(R_c_d - double(r_base_c) * eff_scale_d);
+
+        float half_span = 15.5 * vox_step;
+        vec3 dx_m = model_delta_to_body_vox(vec3(half_span, 0.0, 0.0), b, spc.body_id);
+        vec3 dy_m = model_delta_to_body_vox(vec3(0.0, half_span, 0.0), b, spc.body_id);
+        vec3 dz_m = model_delta_to_body_vox(vec3(0.0, 0.0, half_span), b, spc.body_id);
+
+        // Bombardment crater angular cone culling (exact in meters!)
+        float crater_pad_m = 0.0;
+        bool crater_hit = false;
+        bool crater_coarse = false;
+        uint nc_bomb = (pc.deform_mode == 7u && spc.body_id == 0u) ? min(uint(round(bb.header.z)), 24u) : 0u;
+        float chunk_ang = float((27.72 * double(vox_step)) / R_c_d);
+        for (uint ci = 0u; ci < nc_bomb; ++ci) {
+            vec4 cd = bb.crater_dir_r[ci];
+            float ang = length(N_c - cd.xyz);
+            if (ang <= cd.w * 2.60 + chunk_ang * 1.35) {
+                crater_hit = true;
+                float c_amp_m = (bb.crater_info[ci].x * 1.15 + bb.crater_info[ci].w * 1.75) * scale_eff;
+                float r_k = min(1.0, (chunk_ang * 1.45) / max(cd.w, 1e-5));
+                float sub_k = r_k * r_k * 0.90 + r_k * 0.06;
+                crater_pad_m += c_amp_m * sub_k;
+                if (chunk_ang > cd.w * 0.14) {
+                    crater_coarse = true;
+                }
+            }
+        }
+
+        // World-meter 3-cascade detail displacement (exact 25km / 3km / 350m tiles at ANY planetary/stellar scale!)
+        float det_m1 = smoothstep(5500.0, 14000.0, scale_eff) * smoothstep(900.0, 180.0, vox_step) * min(scale_eff * 0.0018, 280.0);
+        float det_m2 = smoothstep(40000.0, 120000.0, scale_eff) * smoothstep(110.0, 22.0, vox_step) * min(scale_eff * 0.00028, 38.0);
+        float det_m3 = smoothstep(300000.0, 900000.0, scale_eff) * smoothstep(13.0, 2.5, vox_step) * min(scale_eff * 0.000045, 6.0);
+        float det_pad_m = det_m3 * 1.25 + det_m2 * 0.25 + det_m1 * 0.10;
+
+        vec3 an = abs(N_c);
+        uint face_id = (an.x >= an.y && an.x >= an.z) ? 0u : ((an.y >= an.z) ? 1u : 2u);
+        dvec2 pf_d = (face_id == 0u) ? Pc_vox_d.zy : ((face_id == 1u) ? Pc_vox_d.xz : Pc_vox_d.xy);
+        vec2 uv1_c = vec2(fract(pf_d / 25000.0)) + vec2(0.13, 0.37);
+        dvec2 pf2_d = dvec2(pf_d.x * 0.7986 - pf_d.y * 0.6018, pf_d.x * 0.6018 + pf_d.y * 0.7986);
+        vec2 uv2_c = vec2(fract(pf2_d / 3000.0)) + vec2(0.61, 0.29);
+
+        float min_sd_m = 1e30;
+        float max_sd_m = -1e30;
+        float min_ds_m = 1e30;
+        float max_ds_m = -1e30;
+
+        for (uint ci = 0u; ci < 9u; ++ci) {
+            vec3 dp = (ci == 8u)
+                ? vec3(0.0)
+                : (dx_m * ((ci & 1u) != 0u ? 1.0 : -1.0)
+                 + dy_m * (((ci >> 1u) & 1u) != 0u ? 1.0 : -1.0)
+                 + dz_m * (((ci >> 2u) & 1u) != 0u ? 1.0 : -1.0));
+            float dr_m = exact_sphere_dh(N_c, dp, inv_R_c);
+            vec3 u_i = normalize(N_c + dp * inv_R_c);
+            float ds_m = (sample_live_r(u_i, spc.body_id) - r_base_c) * scale_eff;
+            if (det_m1 > 0.0 || det_m2 > 0.0) {
+                vec3 au = abs(u_i);
+                float m1 = max(au.x, max(au.y, au.z));
+                float m2 = au.x + au.y + au.z - m1 - min(au.x, min(au.y, au.z));
+                float ew = clamp((0.996 - m2 / max(m1, 1e-6)) * 28.0, 0.0, 1.0);
+                vec2 dpf = (face_id == 0u) ? dp.zy : ((face_id == 1u) ? dp.xz : dp.xy);
+                float dh = 0.0;
+                if (det_m1 > 0.0) {
+                    dh += textureLod(lunar_detail_tex, uv1_c + dpf * (1.0 / 25000.0), 0.0).r * det_m1;
+                }
+                if (det_m2 > 0.0) {
+                    vec2 dpf2 = vec2(dpf.x * 0.7986 - dpf.y * 0.6018, dpf.x * 0.6018 + dpf.y * 0.7986);
+                    dh += textureLod(lunar_detail_tex, uv2_c + dpf2 * (1.0 / 3000.0), 0.0).r * det_m2;
+                }
+                ds_m += dh * ew;
+            }
+            if (crater_hit) {
+                for (uint bi = 0u; bi < nc_bomb; ++bi) {
+                    ds_m += eval_bombard_crater_delta(u_i, bi) * scale_eff;
+                }
+            }
+            float sd_m = (h_c_vox + dr_m) - ds_m;
+            min_sd_m = min(min_sd_m, sd_m);
+            max_sd_m = max(max_sd_m, sd_m);
+            min_ds_m = min(min_ds_m, ds_m);
+            max_ds_m = max(max_ds_m, ds_m);
+        }
+
+        float ds_span_m = max_ds_m - min_ds_m;
+        has_cliff = (ds_span_m > 0.016 * scale_eff) || crater_coarse;
+        float vox_pad_m = (has_cliff ? 18.0 : 8.0) * vox_step;
+        float non7_base_m = min((has_cliff ? 0.015 : 0.006) * scale_eff, (has_cliff ? 48.0 : 20.0) * vox_step);
+        float floor_pad_m = (pc.deform_mode == 7u)
+            ? (ds_span_m * 0.65 + crater_pad_m + det_pad_m)
+            : (ds_span_m * 0.65 + non7_base_m + det_pad_m);
+        float pad_m = max(vox_pad_m, floor_pad_m) + vox_pad_m * 0.5;
+        if (max_sd_m < -pad_m) {
+            is_solid = true;
+        } else if (min_sd_m > pad_m) {
+            is_empty = true;
+        }
+    } else if (!is_solid && dist_loc > half_diag * 1.02) {
+        float span = 31.0 * vox_step;
+        vec3 p0 = voxel_origin_off_to_body_local(origin_vox, vec3(0.5 * vox_step), b, spc.body_id);
+        vec3 dx = voxel_delta_to_body_local(vec3(span, 0.0, 0.0), b, spc.body_id);
+        vec3 dy = voxel_delta_to_body_local(vec3(0.0, span, 0.0), b, spc.body_id);
+        vec3 dz = voxel_delta_to_body_local(vec3(0.0, 0.0, span), b, spc.body_id);
 
         float min_sd = 1e9;
         float max_sd = -1e9;
         float min_rs = 1e9;
         float max_rs = -1e9;
+
+        // Check if any player bombardment crater overlaps this chunk's angular cone!
+        float crater_pad = 0.0;
+        bool crater_hit = false;
+        bool crater_coarse = false;
+        uint nc_bomb = (pc.deform_mode == 7u && spc.body_id == 0u) ? min(uint(round(bb.header.z)), 24u) : 0u;
+        vec3 chunk_dir = p_loc / max(dist_loc, 1e-6);
+        float chunk_ang = half_diag / max(dist_loc, 1e-4);
+        for (uint ci = 0u; ci < nc_bomb; ++ci) {
+            vec4 cd = bb.crater_dir_r[ci];
+            float ang = length(chunk_dir - cd.xyz);
+            if (ang <= cd.w * 2.60 + chunk_ang * 1.35) {
+                crater_hit = true;
+                float c_amp = bb.crater_info[ci].x * 1.15 + bb.crater_info[ci].w * 1.75;
+                // 9-point (8 corners + center) sampling already captures linear slope; only 2nd-order
+                // curvature scales with (chunk_ang / crater_r)^2 -> 10x fewer wasted underground shell chunks!
+                float r_k = min(1.0, (chunk_ang * 1.45) / max(cd.w, 1e-5));
+                float sub_k = r_k * r_k * 0.90 + r_k * 0.06;
+                crater_pad += c_amp * sub_k;
+                if (chunk_ang > cd.w * 0.14) {
+                    crater_coarse = true;
+                }
+            }
+        }
+
+        // Multi-scale tileable lunar detail displacement material (active >68x, zero cost <=68x!)
+        float vox_ang = (vox_step / scale_eff) / max(b.base_r, 0.15);
+        float det_a1 = (spc.lod_mode != 0u)
+            ? (smoothstep(5500.0, 14000.0, scale_eff) * smoothstep(0.00045, 0.00010, vox_ang) * min(0.0018, 280.0 / scale_eff))
+            : 0.0;
+        float det_a2 = (spc.lod_mode != 0u)
+            ? (smoothstep(40000.0, 120000.0, scale_eff) * smoothstep(0.000055, 0.000012, vox_ang) * min(0.00028, 38.0 / scale_eff))
+            : 0.0;
+        float det_a3 = (spc.lod_mode != 0u)
+            ? (smoothstep(300000.0, 900000.0, scale_eff) * smoothstep(0.0000065, 0.0000015, vox_ang) * min(0.000045, 6.0 / scale_eff))
+            : 0.0;
+        // Since Cascades 1 & 2 are sampled directly at all 9 chunk points below, only Cascade 3 + sub-chunk
+        // slope headroom need padding (cuts wasted shell chunks by ~8x at 1:1 real Moon!)
+        float det_pad = det_a3 * 1.25 + det_a2 * 0.25 + det_a1 * 0.10;
 
         for (uint ci = 0u; ci < 9u; ++ci) {
             vec3 pc_i = (ci == 8u)
@@ -239,6 +774,17 @@ void main() {
                 : (p0 + dx * float(ci & 1u) + dy * float((ci >> 1u) & 1u) + dz * float((ci >> 2u) & 1u));
             float rc = length(pc_i);
             float rs = sample_live_r(pc_i, spc.body_id);
+            if (det_a1 > 0.0 || det_a2 > 0.0 || crater_hit) {
+                vec3 m_i = pc_i / max(rc, 1e-6);
+                if (det_a1 > 0.0 || det_a2 > 0.0) {
+                    rs += sample_detail_cull(m_i, det_a1, det_a2);
+                }
+                if (crater_hit) {
+                    for (uint bi = 0u; bi < nc_bomb; ++bi) {
+                        rs += eval_bombard_crater_delta(m_i, bi);
+                    }
+                }
+            }
             float sd = rc - rs;
             min_sd = min(min_sd, sd);
             max_sd = max(max_sd, sd);
@@ -247,10 +793,16 @@ void main() {
         }
 
         // Only flag cliff if surface radius jumps steeply across this single chunk (canyon wall / deep rim)
+        // or a coarse LOD chunk straddles a player crater whose curvature exceeds linear interpolation.
         float rs_span = max_rs - min_rs;
-        has_cliff = (rs_span > 0.016);
-        // Scale-invariant conservative padding (crisp craters are already sampled in the 9 corners!)
-        float pad = max((has_cliff ? 18.0 : 8.0) / scale_eff, has_cliff ? 0.014 : 0.0045);
+        has_cliff = (rs_span > 0.016) || crater_coarse;
+        // Adaptive conservative padding: tight on 1:1 real Moon (zero shell-list overflow!) & exact on 53x cliffs!
+        float vox_pad = ((has_cliff ? 18.0 : 8.0) * vox_step) / scale_eff;
+        float non7_base = min(has_cliff ? 0.015 : 0.006, (has_cliff ? 48.0 : 20.0) * vox_step / scale_eff);
+        float floor_pad = (pc.deform_mode == 7u)
+            ? (rs_span * 0.65 + crater_pad + det_pad)
+            : (rs_span * 0.65 + non7_base + det_pad);
+        float pad = max(vox_pad, floor_pad) + vox_pad * 0.5;
         if (max_sd < -pad) {
             is_solid = true;
         } else if (min_sd > pad) {
@@ -270,7 +822,7 @@ void main() {
             page_table[vidx] = 0xFFFFFFFEu;
             uint si = atomicAdd(counters[2], 1u);
             if (si < pc.max_solid_slots) {
-                solid_list[si] = uvec4(cx, cy, cz, 1u);
+                solid_list[si] = uvec4(store_c, 1u | (lod << 8u));
             }
             uvec4 ballot = subgroupBallot(true);
             uint n_lane = bitCount(ballot.x);
@@ -281,7 +833,7 @@ void main() {
         }
     }
 
-    uint flags = (is_solid ? 1u : 0u) | (has_cliff ? 2u : 0u);
+    uint flags = (is_solid ? 1u : 0u) | (has_cliff ? 2u : 0u) | (lod << 8u);
     uint si = atomicAdd(counters[22], 1u);
     if (si < pc.max_shell_slots) {
         lunar_shell_list[si] = uvec4(cx, cy, cz, flags);

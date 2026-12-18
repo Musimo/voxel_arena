@@ -1,7 +1,7 @@
 #version 450
 
 // Multi-mode ultra-fast GPU sparse pool maintenance & indirect dispatch setup:
-//   mode 0: Snapshot prev_alloc_count -> indirect[0..2], reset frame counters (1 thread)
+//   mode 0: Snapshot prev_alloc_count -> indirect[0..2], reset frame counters & write clipmap header
 //   mode 1: Clear virtual page_table (0xFFFFFFFF) + xz_seen (0) (256 threads/wg)
 //   mode 2: Zero ONLY prev_alloc_count used slots in pool_chunks & pool_coords (dispatch_indirect)
 //   mode 3: Post-voxelize indirect setup (writes active_xz dispatch; also greedy if shell mode)
@@ -16,6 +16,10 @@ layout(push_constant) uniform PushConstants {
     uint max_pool_slots;
     uint max_solid_slots;
     uint solid_mode;
+    uint lod_clip_half; // 0 = single-LOD uniform grid, >0 = GPU Clipmap LOD (even, <= 32)
+    float cam_x;
+    float cam_y;
+    float cam_z;
 } pc;
 
 layout(std430, set = 0, binding = 0) buffer PageTable {
@@ -37,7 +41,7 @@ layout(std430, set = 0, binding = 3) buffer XzSeen {
 layout(std430, set = 0, binding = 4) buffer Counters {
     // [0]=alloc_count, [1]=active_xz_count, [2]=solid_count, [3]=quad_count,
     // [4]=voxels_lo, [5]=voxels_hi, [6]=active_chunks, [7]=solid_pos_count,
-    // [8]=prev_alloc_count, [9]=pool_overflow
+    // [8]=prev_alloc_count, [9]=pool_overflow, [10..15]=per-face quad counts
     uint counters[];
 };
 
@@ -73,12 +77,19 @@ void main() {
             counters[13] = 0u;
             counters[14] = 0u;
             counters[15] = 0u;
+            counters[200] = 0u; // free_head
+            counters[201] = 0u; // free_tail
+            counters[202] = 0u; // free_tail_snap
+            // Clipmap header (page_table[0..303]) is uploaded directly from CPU in exact f64/i64 Floating-Origin coordinates!
         }
     } else if (pc.mode == 1u) {
         // 128-bit vectorized coalesced clear (STG.E.128) for peak ~850 GB/s VRAM bandwidth!
+        // Skip first 76 uvec4s (304 u32s) in Clipmap LOD mode so the Floating-Origin header stays intact.
+        uint v4_start = ((pc.lod_clip_half & 0xFFFFu) > 0u) ? 76u : 0u;
         uint v4_count = (pc.total_virtual_chunks + 3u) >> 2u;
-        if (gid < v4_count) {
-            page_table_v4[gid] = uvec4(0xFFFFFFFFu);
+        uint idx = gid + v4_start;
+        if (idx < v4_count) {
+            page_table_v4[idx] = uvec4(0xFFFFFFFFu);
         }
         if (gid < pc.total_xz) {
             xz_seen[gid * 2u]      = 0xFFFFFFFFu; // min_cy (0xFFFFFFFFu == unseen)
@@ -118,7 +129,30 @@ void main() {
             indirect[6]  = alloc_n;
             indirect[7]  = 6u;
             indirect[8]  = 1u;
-            indirect[9]  = solid_n;
+            counters[17] = solid_n;
+            indirect[9]  = (solid_n + 31u) >> 5u;
+            indirect[10] = 6u;
+            indirect[11] = 1u;
+        }
+    } else if (pc.mode == 5u) {
+        // Fast Rotate-Only Re-Mesh setup: keep cached voxels intact, reset ONLY greedy output counters & indirects!
+        if (gid == 0u) {
+            counters[3]  = 0u;
+            counters[7]  = 0u;
+            counters[10] = 0u;
+            counters[11] = 0u;
+            counters[12] = 0u;
+            counters[13] = 0u;
+            counters[14] = 0u;
+            counters[15] = 0u;
+
+            uint alloc_n = min(counters[0], pc.max_pool_slots);
+            uint solid_n = min(counters[2], pc.max_solid_slots);
+            indirect[6]  = alloc_n;
+            indirect[7]  = 6u;
+            indirect[8]  = 1u;
+            counters[17] = solid_n;
+            indirect[9]  = (solid_n + 31u) >> 5u;
             indirect[10] = 6u;
             indirect[11] = 1u;
         }

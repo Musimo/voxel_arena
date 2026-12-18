@@ -61,7 +61,31 @@ layout(push_constant) uniform PushConstants {
     uint solid_mode;
     uint max_pool_slots;
     uint tri_offset;
+    uint lod_mode; // 0 = uniform single-LOD, 1 = GPU Clipmap Multi-LOD (header in page_table[0..31])
 } pc;
+
+// Per-warp clipmap context (identical across all 32 lanes of a triangle!)
+uint g_lod = 0u;
+uint g_pt_base = 0u;
+uint g_sx = 0u;
+uint g_sy = 0u;
+uint g_sz = 0u;
+uint g_stride_x = 0u;
+uint g_stride_y = 0u;
+uint g_xz_base = 0u;
+uint g_xz_stride_x = 0u;
+uint g_xz_cap = 0u;
+vec3 g_origin_vox = vec3(0.0);
+float g_vox_step = 1.0;
+uvec3 g_min_mod = uvec3(0u);
+
+uint pt_addr(uint cx, uint cy, uint cz) {
+    if (pc.lod_mode != 0u) {
+        uvec3 tc = (uvec3(cx, cy, cz) + g_min_mod) & 127u;
+        return g_pt_base + (tc.x << 14u) + (tc.y << 7u) + tc.z;
+    }
+    return g_pt_base + cx * g_stride_x + cy * g_stride_y + cz;
+}
 
 void cross64(int ax, int ay, int bx, int by, out int dh, out uint dl) {
     int h1, l1_s, h2, l2_s;
@@ -123,14 +147,20 @@ uint sparse_get_or_alloc_slot(uint chunk_idx, uint cx, uint cy, uint cz) {
                         uint cand = atomicAdd(counters[0], 1u);
                         if (cand < pc.max_pool_slots) {
                             atomicExchange(page_table[target], cand);
-                            pool_coords[cand] = uvec4(cx, cy, cz, 1u);
-                            chunk_positions[cand] = vec4(float(cx * 32u), float(cy * 32u), float(cz * 32u), 0.0);
-                            uint xz_idx = cx * pc.size_z + cz;
+                            uvec3 store_c = (pc.lod_mode != 0u)
+                                ? ((uvec3(cx, cy, cz) + g_min_mod) & 127u)
+                                : uvec3(cx, cy, cz);
+                            pool_coords[cand] = uvec4(store_c, 1u | (g_lod << 8u));
+                            chunk_positions[cand] = vec4(
+                                g_origin_vox + vec3(float(cx), float(cy), float(cz)) * (32.0 * g_vox_step),
+                                (pc.lod_mode != 0u) ? g_vox_step : 0.0
+                            );
+                            uint xz_idx = g_xz_base + cx * g_xz_stride_x + cz;
                             uint prev_min = atomicMin(xz_bounds[xz_idx * 2u], cy);
                             atomicMax(xz_bounds[xz_idx * 2u + 1u], cy);
                             if (prev_min == 0xFFFFFFFFu) {
                                 uint pos = atomicAdd(counters[1], 1u);
-                                if (pos < pc.size_x * pc.size_z) {
+                                if (pos < g_xz_cap) {
                                     active_xz_list[pos] = xz_idx;
                                 }
                             }
@@ -154,9 +184,9 @@ uint sparse_get_or_alloc_slot(uint chunk_idx, uint cx, uint cy, uint cz) {
     return slot;
 }
 
-void set_voxel_bit(int wx, int wy, int wz, uint yz, inout uint cached_ci, inout uint cached_slot) {
+void set_voxel_bit(int wx, int wy, int wz, inout uint cached_ci, inout uint cached_slot) {
     if (wx < 0 || wy < 0 || wz < 0) return;
-    if (wx >= int(pc.size_x * 32u) || wy >= int(pc.size_y * 32u) || wz >= int(pc.size_z * 32u)) return;
+    if (wx >= int(g_sx * 32u) || wy >= int(g_sy * 32u) || wz >= int(g_sz * 32u)) return;
 
     uint cx = uint(wx) >> 5u;
     uint cy = uint(wy) >> 5u;
@@ -164,7 +194,7 @@ void set_voxel_bit(int wx, int wy, int wz, uint yz, inout uint cached_ci, inout 
     uint lx = uint(wx) & 31u;
     uint ly = uint(wy) & 31u;
     uint lz = uint(wz) & 31u;
-    uint chunk_idx = cx * yz + cy * pc.size_z + cz;
+    uint chunk_idx = pt_addr(cx, cy, cz);
     uint slot;
     if (chunk_idx == cached_ci) {
         slot = cached_slot;
@@ -198,8 +228,8 @@ void voxelize_solid_xor(vec3 v0, vec3 v1, vec3 v2, uint lid) {
         float ty = y1; y1 = y2; y2 = ty;
     }
 
-    int max_wx = int(pc.size_x * 32u) - 1;
-    int max_wz = int(pc.size_z * 32u) - 1;
+    int max_wx = int(g_sx * 32u) - 1;
+    int max_wz = int(g_sz * 32u) - 1;
 
     int min_xi = min(p0.x, min(p1.x, p2.x));
     int max_xi = max(p0.x, max(p1.x, p2.x));
@@ -218,8 +248,7 @@ void voxelize_solid_xor(vec3 v0, vec3 v1, vec3 v2, uint lid) {
     uint bw = uint(max_x - min_x + 1);
     uint bh = uint(max_z - min_z + 1);
     uint total_px = bw * bh;
-    uint yz = pc.size_y * pc.size_z;
-    int world_h = int(pc.size_y * 32u);
+    int world_h = int(g_sy * 32u);
     float y_min_tri = min(y0, min(y1, y2));
     float y_max_tri = max(y0, max(y1, y2));
 
@@ -262,7 +291,9 @@ void voxelize_solid_xor(vec3 v0, vec3 v1, vec3 v2, uint lid) {
 
             uint cx = uint(wx) >> 5u;
             uint lx = uint(wx) & 31u;
-            uint cx_base0 = cx * yz;
+            uint cx_base0 = (pc.lod_mode != 0u)
+                ? (g_pt_base + (((cx + g_min_mod.x) & 127u) << 14u))
+                : (g_pt_base + cx * g_stride_x);
             bool entered = false;
 
             for (int wz = min_z; wz <= max_z; ++wz) {
@@ -282,7 +313,9 @@ void voxelize_solid_xor(vec3 v0, vec3 v1, vec3 v2, uint lid) {
                         uint ly = uint(y_start) & 31u;
                         uint cz = uint(wz) >> 5u;
                         uint lz = uint(wz) & 31u;
-                        uint chunk_idx = cx_base0 + cy * pc.size_z + cz;
+                        uint chunk_idx = (pc.lod_mode != 0u)
+                            ? (cx_base0 + (((cy + g_min_mod.y) & 127u) << 7u) + ((cz + g_min_mod.z) & 127u))
+                            : (cx_base0 + cy * g_stride_y + cz);
                         uint slot;
                         if (chunk_idx == cached_ci) {
                             slot = cached_slot;
@@ -351,7 +384,7 @@ void voxelize_solid_xor(vec3 v0, vec3 v1, vec3 v2, uint lid) {
                 uint lx = uint(wx) & 31u;
                 uint ly = uint(y_start) & 31u;
                 uint lz = uint(wz) & 31u;
-                uint chunk_idx = cx * yz + cy * pc.size_z + cz;
+                uint chunk_idx = pt_addr(cx, cy, cz);
                 uint slot;
                 if (chunk_idx == cached_ci) {
                     slot = cached_slot;
@@ -383,21 +416,21 @@ void voxelize_surface_shell(vec3 v0, vec3 v1, vec3 v2, uint lid) {
     if (dom == 1u) {
         p0 = v0.xz; p1 = v1.xz; p2 = v2.xz;
         d0 = v0.y;  d1 = v1.y;  d2 = v2.y;
-        lim_u = int(pc.size_x * 32u) - 1;
-        lim_v = int(pc.size_z * 32u) - 1;
-        lim_w = int(pc.size_y * 32u) - 1;
+        lim_u = int(g_sx * 32u) - 1;
+        lim_v = int(g_sz * 32u) - 1;
+        lim_w = int(g_sy * 32u) - 1;
     } else if (dom == 0u) {
         p0 = v0.yz; p1 = v1.yz; p2 = v2.yz;
         d0 = v0.x;  d1 = v1.x;  d2 = v2.x;
-        lim_u = int(pc.size_y * 32u) - 1;
-        lim_v = int(pc.size_z * 32u) - 1;
-        lim_w = int(pc.size_x * 32u) - 1;
+        lim_u = int(g_sy * 32u) - 1;
+        lim_v = int(g_sz * 32u) - 1;
+        lim_w = int(g_sx * 32u) - 1;
     } else {
         p0 = v0.xy; p1 = v1.xy; p2 = v2.xy;
         d0 = v0.z;  d1 = v1.z;  d2 = v2.z;
-        lim_u = int(pc.size_x * 32u) - 1;
-        lim_v = int(pc.size_y * 32u) - 1;
-        lim_w = int(pc.size_z * 32u) - 1;
+        lim_u = int(g_sx * 32u) - 1;
+        lim_v = int(g_sy * 32u) - 1;
+        lim_w = int(g_sz * 32u) - 1;
     }
 
     float area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
@@ -427,7 +460,6 @@ void voxelize_surface_shell(vec3 v0, vec3 v1, vec3 v2, uint lid) {
     uint bw = uint(max_u - min_u + 1);
     uint bh = uint(max_v - min_v + 1);
     uint total_px = bw * bh;
-    uint yz = pc.size_y * pc.size_z;
     uint cached_ci = 0xFFFFFFFFu;
     uint cached_slot = 0xFFFFFFFFu;
 
@@ -445,11 +477,11 @@ void voxelize_surface_shell(vec3 v0, vec3 v1, vec3 v2, uint lid) {
             float d = clamp((e1 * d0 + e2 * d1 + e0 * d2) * inv_area, d_min_tri, d_max_tri);
             int w = clamp(int(floor(d)), 0, lim_w);
             if (dom == 1u) {
-                set_voxel_bit(u, w, v, yz, cached_ci, cached_slot);
+                set_voxel_bit(u, w, v, cached_ci, cached_slot);
             } else if (dom == 0u) {
-                set_voxel_bit(w, u, v, yz, cached_ci, cached_slot);
+                set_voxel_bit(w, u, v, cached_ci, cached_slot);
             } else {
-                set_voxel_bit(u, v, w, yz, cached_ci, cached_slot);
+                set_voxel_bit(u, v, w, cached_ci, cached_slot);
             }
         }
     }
@@ -463,9 +495,48 @@ void main() {
     uint tri_idx = rel_idx + pc.tri_offset;
     uint lid = gl_LocalInvocationID.x;
     uvec3 tri = triangles[tri_idx].xyz;
-    vec3 v0 = deformed_verts[tri.x].xyz;
+    vec4 dv0 = deformed_verts[tri.x];
+    vec3 v0 = dv0.xyz;
     vec3 v1 = deformed_verts[tri.y].xyz;
     vec3 v2 = deformed_verts[tri.z].xyz;
+
+    if (pc.lod_mode != 0u) {
+        g_lod = min(uint(round(dv0.w)), 15u);
+        uint clip_dim = page_table[1];
+        uint hb = 4u + g_lod * 4u;
+        vec3 lod_orig_rel = uintBitsToFloat(uvec3(page_table[hb], page_table[hb + 1u], page_table[hb + 2u]));
+        g_pt_base = page_table[hb + 3u];
+        uint pm = page_table[68u + g_lod * 4u + 3u];
+        g_min_mod = uvec3(pm & 127u, (pm >> 7u) & 127u, (pm >> 14u) & 127u);
+        g_sx = clip_dim;
+        g_sy = clip_dim;
+        g_sz = clip_dim;
+        g_stride_x = 16384u;
+        g_stride_y = 128u;
+        g_xz_base = g_lod * 16384u;
+        g_xz_stride_x = 128u;
+        g_xz_cap = 16u * 16384u;
+        g_vox_step = exp2(float(page_table[3] + g_lod));
+        g_origin_vox = lod_orig_rel;
+        float inv_s = 1.0 / g_vox_step;
+        v0 = (v0 - g_origin_vox) * inv_s;
+        v1 = (v1 - g_origin_vox) * inv_s;
+        v2 = (v2 - g_origin_vox) * inv_s;
+    } else {
+        g_lod = 0u;
+        g_pt_base = 0u;
+        g_min_mod = uvec3(0u);
+        g_sx = pc.size_x;
+        g_sy = pc.size_y;
+        g_sz = pc.size_z;
+        g_stride_x = pc.size_y * pc.size_z;
+        g_stride_y = pc.size_z;
+        g_xz_base = 0u;
+        g_xz_stride_x = pc.size_z;
+        g_xz_cap = pc.size_x * pc.size_z;
+        g_origin_vox = vec3(0.0);
+        g_vox_step = 1.0;
+    }
 
     if (pc.solid_mode != 0u) {
         voxelize_solid_xor(v0, v1, v2, lid);

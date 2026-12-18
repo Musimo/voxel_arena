@@ -1,0 +1,51 @@
+#version 450
+
+// Conservative Max-Depth Hi-Z Pyramid Builder (standard 0..1 depth: 0=near, 1=far).
+//   stage == 0: Downsamples arbitrary-size D32_SFLOAT depth_buffer -> power-of-two hiz_mip[0]
+//               by taking the exact conservative max over all source pixels covered by each dst texel.
+//   stage == 1: Downsamples hiz_mip[k-1] -> hiz_mip[k] via exact 2x2 max reduction.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform HizPC {
+    uint src_w;
+    uint src_h;
+    uint dst_w;
+    uint dst_h;
+    uint stage;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D src_depth;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D dst_hiz;
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.dst_w || p.y >= pc.dst_h) {
+        return;
+    }
+
+    float max_d = 0.0;
+    if (pc.stage == 0u) {
+        int x0 = int((p.x * pc.src_w) / pc.dst_w);
+        int x1 = int(((p.x + 1u) * pc.src_w + pc.dst_w - 1u) / pc.dst_w) - 1;
+        int y0 = int((p.y * pc.src_h) / pc.dst_h);
+        int y1 = int(((p.y + 1u) * pc.src_h + pc.dst_h - 1u) / pc.dst_h) - 1;
+        x1 = clamp(x1, x0, int(pc.src_w) - 1);
+        y1 = clamp(y1, y0, int(pc.src_h) - 1);
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                max_d = max(max_d, texelFetch(src_depth, ivec2(x, y), 0).r);
+            }
+        }
+    } else {
+        ivec2 base = ivec2(p * 2u);
+        ivec2 max_c = ivec2(int(pc.src_w) - 1, int(pc.src_h) - 1);
+        float d00 = texelFetch(src_depth, min(base + ivec2(0, 0), max_c), 0).r;
+        float d10 = texelFetch(src_depth, min(base + ivec2(1, 0), max_c), 0).r;
+        float d01 = texelFetch(src_depth, min(base + ivec2(0, 1), max_c), 0).r;
+        float d11 = texelFetch(src_depth, min(base + ivec2(1, 1), max_c), 0).r;
+        max_d = max(max(d00, d10), max(d01, d11));
+    }
+
+    imageStore(dst_hiz, ivec2(p), vec4(max_d, 0.0, 0.0, 0.0));
+}

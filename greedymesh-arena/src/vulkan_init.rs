@@ -24,6 +24,9 @@ pub fn select_device_features(
     if sup.shader_int64 {
         f.shader_int64 = true;
     }
+    if sup.shader_float64 {
+        f.shader_float64 = true;
+    }
     if sup.shader_int16 {
         f.shader_int16 = true;
     }
@@ -44,6 +47,15 @@ pub fn select_device_features(
     }
     if sup.vulkan_memory_model_device_scope {
         f.vulkan_memory_model_device_scope = true;
+    }
+    if sup.multi_draw_indirect {
+        f.multi_draw_indirect = true;
+    }
+    if sup.draw_indirect_count {
+        f.draw_indirect_count = true;
+    }
+    if sup.shader_clip_distance {
+        f.shader_clip_distance = true;
     }
 
     f

@@ -175,6 +175,16 @@ pub mod lunar_bake_live {
     }
 }
 
+pub mod lunar_bake_detail {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/lunar_bake_detail.comp",
+        include: ["src/shaders"],
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
 pub mod sparse_lunar_cull {
     vulkano_shaders::shader! {
         ty: "compute",
@@ -190,6 +200,33 @@ pub mod sparse_lunar_fill {
         ty: "compute",
         path: "src/shaders/sparse_lunar_fill.comp",
         include: ["src/shaders"],
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
+pub mod sparse_clipmap_maintain {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/sparse_clipmap_maintain.comp",
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
+pub mod hiz_reduce {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/hiz_reduce.comp",
+        vulkan_version: "1.2",
+        spirv_version: "1.5",
+    }
+}
+
+pub mod cull_mdi_hiz {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        path: "src/shaders/cull_mdi_hiz.comp",
         vulkan_version: "1.2",
         spirv_version: "1.5",
     }

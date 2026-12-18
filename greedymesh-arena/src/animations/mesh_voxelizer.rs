@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{DVec3, Mat4, Quat, Vec3};
 use rayon::prelude::*;
 use vulkano::{
     buffer::{Buffer, BufferCreateInfo, BufferUsage, Subbuffer},
@@ -56,6 +56,7 @@ pub enum PolyModelPreset {
     CrateredMoon,
     MoonCollision,
     MoonSandbox,
+    LunarBombardment,
     CustomObj,
 }
 
@@ -65,6 +66,9 @@ impl PolyModelPreset {
             "moon" | "lunar" | "crater" | "luna" | "1" | "5" => Some(Self::CrateredMoon),
             "collision" | "impact" | "moons" | "crash" | "2" | "6" => Some(Self::MoonCollision),
             "sandbox" | "drag" | "interactive" | "play" | "3" | "7" => Some(Self::MoonSandbox),
+            "bombard" | "bombardment" | "meteor" | "meteors" | "shoot" | "4" => {
+                Some(Self::LunarBombardment)
+            }
             _ => None,
         }
     }
@@ -74,6 +78,7 @@ impl PolyModelPreset {
             Self::CrateredMoon => "Cratered Moon",
             Self::MoonCollision => "Moon Collision",
             Self::MoonSandbox => "Moon Sandbox (Drag & Smash!)",
+            Self::LunarBombardment => "Lunar Bombardment (1km Meteors!)",
             Self::CustomObj => "Custom OBJ",
         }
     }
@@ -84,12 +89,746 @@ impl PolyModelPreset {
             Self::CrateredMoon => 4,
             Self::MoonCollision => 5,
             Self::MoonSandbox => 6,
+            Self::LunarBombardment => 7,
         }
     }
 }
 
 pub const MAX_SANDBOX_IMPACTS: usize = 8;
 pub const MAX_DEBRIS_BURSTS: usize = 4;
+pub const MAX_METEOR_BODIES: usize = 16;
+pub const MAX_BOMBARD_CRATERS: usize = 24;
+
+/// GPU uniform buffer for Mode 7 (`LunarBombardment`): 1 real-scale Moon + up to 16 active
+/// flying multi-shape 1 km voxel meteorites / ballistic ejecta boulders + up to 24 permanent
+/// infinite-resolution 1-meter voxel craters!
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct BombardGpuData {
+    pub header: [f32; 4],                                // x = spin_y, y = num_bodies, z = num_craters, w = time
+    pub body_pos_r: [[f32; 4]; MAX_METEOR_BODIES],       // xyz = pos_model, w = radius_model (<=0 inactive)
+    pub body_quat: [[f32; 4]; MAX_METEOR_BODIES],        // xyzw = unit quaternion orientation
+    pub body_meta: [[f32; 4]; MAX_METEOR_BODIES],        // x = shape_type (0..5), y = seed, z = age, w = is_ejecta (0/1)
+    pub crater_dir_r: [[f32; 4]; MAX_BOMBARD_CRATERS],   // xyz = Moon-local unit dir, w = ang_radius
+    pub crater_info: [[f32; 4]; MAX_BOMBARD_CRATERS],    // x = depth_model, y = age, z = seed, w = rim_height_model
+}
+
+impl Default for BombardGpuData {
+    fn default() -> Self {
+        bytemuck::Zeroable::zeroed()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MeteorBody {
+    pub active: bool,
+    pub pos_model: Vec3,
+    pub vel_model: Vec3,
+    pub quat: Quat,
+    pub ang_vel: Vec3,
+    pub radius_model: f32,
+    pub radius_vox: f32,
+    pub shape_type: u32,
+    pub seed: f32,
+    pub is_ejecta: bool,
+    pub age: f32,
+    pub gravity_acc: f32,
+}
+
+impl Default for MeteorBody {
+    fn default() -> Self {
+        Self {
+            active: false,
+            pos_model: Vec3::ZERO,
+            vel_model: Vec3::ZERO,
+            quat: Quat::IDENTITY,
+            ang_vel: Vec3::ZERO,
+            radius_model: 0.0,
+            radius_vox: 500.0,
+            shape_type: 0,
+            seed: 0.0,
+            is_ejecta: false,
+            age: 0.0,
+            gravity_acc: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BombardCrater {
+    pub dir_local: Vec3,
+    pub ang_radius: f32,
+    pub depth_model: f32,
+    pub rim_model: f32,
+    pub surface_r_model: f32,
+    pub age: f32,
+    pub seed: f32,
+}
+
+/// Interactive single-Moon meteorite bombardment simulation (Mode 4 / `deform_mode == 7`).
+/// Player fires 1 km diameter meteorites of 6 distinct procedural 3D shapes into a 1:1 real Moon,
+/// permanently carving meter-resolution craters with glowing molten floors & ballistic ejecta!
+#[derive(Clone, Debug)]
+pub struct MeteorBombardState {
+    pub spin_y: f32,
+    pub spin_enabled: bool,
+    pub time_total: f32,
+    pub bodies: [MeteorBody; MAX_METEOR_BODIES],
+    pub craters: Vec<BombardCrater>,
+    pub total_impacts: u32,
+    pub next_shape: u32,
+    pub rng_state: u32,
+    pub latest_impact_dir: Vec3,
+    pub latest_impact_r_model: f32,
+    pub latest_impact_crater_r: f32,
+    pub latest_impact_age: f32,
+}
+
+impl Default for MeteorBombardState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MeteorBombardState {
+    pub const MOON_BASE_R: f32 = 0.88;
+    /// Exact `scale_vox` so `2 * MOON_BASE_R * scale_vox == 3,474,800` voxels (1:1 real Moon, 1 vox = 1 m!).
+    pub const REAL_MOON_SCALE_VOX: f32 = 3_474_800.0 / (2.0 * Self::MOON_BASE_R);
+
+    pub fn new() -> Self {
+        Self {
+            spin_y: 0.0,
+            spin_enabled: false,
+            time_total: 0.0,
+            bodies: [MeteorBody::default(); MAX_METEOR_BODIES],
+            craters: Vec::new(),
+            total_impacts: 0,
+            next_shape: 0,
+            rng_state: 0x5EED_C0DE,
+            latest_impact_dir: Vec3::Z,
+            latest_impact_r_model: Self::MOON_BASE_R,
+            latest_impact_crater_r: 0.003,
+            latest_impact_age: -1.0,
+        }
+    }
+
+    fn eval_crater_delta_local(m: Vec3, c: &BombardCrater) -> f32 {
+        let diff = m - c.dir_local;
+        let ang = diff.length();
+        if ang > c.ang_radius * 2.55 {
+            return 0.0;
+        }
+        let ref_v = if c.dir_local.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let t1 = c.dir_local.cross(ref_v).normalize_or_zero();
+        let t2 = c.dir_local.cross(t1);
+        let u1 = diff.dot(t1);
+        let u2 = diff.dot(t2);
+        let theta = if u1.abs() + u2.abs() > 1e-6 { u2.atan2(u1) } else { 0.0 };
+        let jag = 1.0
+            + 0.085 * (theta * 5.0 + c.seed).sin()
+            + 0.048 * (theta * 9.0 - c.seed * 1.7).cos()
+            + 0.028 * (theta * 15.0 + c.seed * 2.3).sin();
+        let d = ang / (c.ang_radius * jag).max(1e-6);
+        let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let excav = smoothstep(0.0, 0.30, c.age);
+        let mut delta = 0.0f32;
+        if d < 1.0 {
+            let bowl = 1.0 - d * d;
+            let terrace = 0.055
+                * (d * 18.8495).sin()
+                * smoothstep(0.45, 0.92, d)
+                * (1.0 - smoothstep(0.92, 1.0, d));
+            let flat_floor = (bowl * 1.15).min(0.86 + 0.14 * bowl);
+            let peak = 0.30 * (-(d * d) / 0.036).exp();
+            delta -= c.depth_model * (flat_floor - peak - terrace) * excav;
+        }
+        if d > 0.70 && d < 2.15 {
+            let rt = (d - 1.02) / if d < 1.02 { 0.14 } else { 0.36 };
+            let ejecta_rib = 0.88 + 0.12 * (theta * 11.0 + c.seed * 3.1).cos();
+            delta += c.rim_model * (-(rt * rt)).exp() * ejecta_rib * excav;
+        }
+        delta
+    }
+
+    /// Undeformed base lunar relief radius in model space (matches GPU `lunar_bake_base.comp`, no player craters).
+    pub fn base_surface_r_model(dir_local: Vec3) -> f32 {
+        let m = dir_local.normalize_or_zero();
+        let disp = shared_cratered_moon_catalog().eval_relief(m);
+        (Self::MOON_BASE_R * (1.0 + disp)).max(0.20)
+    }
+
+    /// Exact visible lunar surface radius in model space (matches GPU `lunar_bake_base.comp` + carved craters!).
+    pub fn surface_r_model_local(&self, dir_local: Vec3) -> f32 {
+        let m = dir_local.normalize_or_zero();
+        let disp = shared_cratered_moon_catalog().eval_relief(m);
+        let mut r = Self::MOON_BASE_R * (1.0 + disp);
+        for c in &self.craters {
+            r += Self::eval_crater_delta_local(m, c);
+        }
+        r.max(0.20)
+    }
+
+    /// Exact visible lunar surface radius in model space for a world-space unit direction (accounting for `spin_y`).
+    pub fn surface_r_model_world(&self, dir_world: Vec3) -> f32 {
+        let dir_local = (Quat::from_rotation_y(-self.spin_y) * dir_world).normalize_or_zero();
+        self.surface_r_model_local(dir_local)
+    }
+
+    /// Exact ray-vs-lunar-relief intersection in voxel distance (`f64` origin/center/scale -> exact up to 10^15 m!).
+    pub fn raycast_surface_vox_d(
+        &self,
+        ray_orig_d: DVec3,
+        ray_dir: Vec3,
+        grid_center_d: DVec3,
+        scale_vox_d: f64,
+    ) -> Option<f64> {
+        let s_d = scale_vox_d.max(1.0);
+        let orig_m = ((ray_orig_d - grid_center_d) / s_d).as_vec3();
+        let dir = ray_dir.normalize_or_zero();
+        let r_max = Self::MOON_BASE_R * 1.095 + 0.025;
+        let r_min = Self::MOON_BASE_R * 0.82;
+
+        let oc = orig_m;
+        let b = oc.dot(dir);
+        let c_out = oc.length_squared() - r_max * r_max;
+        let disc_out = b * b - c_out;
+        if disc_out < 0.0 {
+            return None;
+        }
+        let s_out = disc_out.sqrt();
+        let t_enter = (-b - s_out).max(0.0);
+        let t_exit_out = -b + s_out;
+        if t_exit_out <= 0.0 {
+            return None;
+        }
+
+        // Stop marching once the ray would enter the deep inner solid core
+        let c_in = oc.length_squared() - r_min * r_min;
+        let disc_in = b * b - c_in;
+        let t_end = if disc_in >= 0.0 {
+            let t_in = -b - disc_in.sqrt();
+            if t_in > t_enter { t_in.min(t_exit_out) } else { t_exit_out }
+        } else {
+            t_exit_out
+        };
+
+        const STEPS: usize = 72;
+        let span = (t_end - t_enter).max(1e-5);
+        let dt = span / STEPS as f32;
+        let mut t_prev = t_enter;
+        let mut f_prev = {
+            let p = orig_m + dir * t_prev;
+            let pl = p.length();
+            pl - self.surface_r_model_world(p / pl.max(1e-6))
+        };
+        if f_prev <= 0.0 {
+            return Some(t_prev as f64 * s_d);
+        }
+
+        for i in 1..=STEPS {
+            let t = t_enter + dt * i as f32;
+            let p = orig_m + dir * t;
+            let pl = p.length();
+            let f = pl - self.surface_r_model_world(p / pl.max(1e-6));
+            if f <= 0.0 {
+                // 12-step bisection -> sub-meter precision on 3,474 km Moon!
+                let mut lo = t_prev;
+                let mut hi = t;
+                for _ in 0..12 {
+                    let mid = 0.5 * (lo + hi);
+                    let pm = orig_m + dir * mid;
+                    let pml = pm.length();
+                    let fm = pml - self.surface_r_model_world(pm / pml.max(1e-6));
+                    if fm <= 0.0 {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                return Some(hi as f64 * s_d);
+            }
+            t_prev = t;
+            f_prev = f;
+        }
+        let _ = f_prev;
+        None
+    }
+
+    /// Exact ray-vs-lunar-relief intersection in voxel distance (sphere-march + 12-step bisection).
+    pub fn raycast_surface_vox(
+        &self,
+        ray_orig: Vec3,
+        ray_dir: Vec3,
+        grid_center: Vec3,
+        scale_vox: f32,
+    ) -> Option<f32> {
+        self.raycast_surface_vox_d(
+            ray_orig.as_dvec3(),
+            ray_dir,
+            grid_center.as_dvec3(),
+            scale_vox as f64,
+        )
+        .map(|d| d as f32)
+    }
+
+    pub fn reset(&mut self) {
+        let keep_spin = self.spin_enabled;
+        *self = Self::new();
+        self.spin_enabled = keep_spin;
+    }
+
+    pub fn shape_name(shape: u32) -> &'static str {
+        match shape % 6 {
+            0 => "Angular Chondrite",
+            1 => "Elongated Iron Shard",
+            2 => "Contact-Binary Comet",
+            3 => "Cratered Asteroid",
+            4 => "Fractured Wedge Slab",
+            _ => "Crystalline Rubble-Pile",
+        }
+    }
+
+    fn next_rand01(&mut self) -> f32 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng_state = x;
+        (x & 0x00FF_FFFF) as f32 / 16_777_215.0
+    }
+
+    fn ray_sphere_near(orig: Vec3, dir: Vec3, center: Vec3, radius: f32) -> Option<f32> {
+        let oc = orig - center;
+        let b = oc.dot(dir);
+        let c = oc.length_squared() - radius * radius;
+        let disc = b * b - c;
+        if disc < 0.0 {
+            return None;
+        }
+        let s = disc.sqrt();
+        let t1 = -b - s;
+        if t1 > 0.0 {
+            Some(t1)
+        } else {
+            let t2 = -b + s;
+            if t2 > 0.0 { Some(t2) } else { None }
+        }
+    }
+
+    fn alloc_body_slot(&self, prefer_player: bool) -> usize {
+        if let Some(i) = self.bodies.iter().position(|b| !b.active) {
+            return i;
+        }
+        // Evict oldest ejecta first if spawning a player meteorite
+        if prefer_player {
+            if let Some((i, _)) = self
+                .bodies
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.is_ejecta)
+                .max_by(|a, b| a.1.age.total_cmp(&b.1.age))
+            {
+                return i;
+            }
+        }
+        self.bodies
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.age.total_cmp(&b.1.age))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    /// `f64`-exact meteorite launch from any planetary or stellar scale (up to 10^15 m).
+    pub fn fire_meteorites_d(
+        &mut self,
+        ray_orig_d: DVec3,
+        ray_dir: Vec3,
+        cam_right: Vec3,
+        cam_up: Vec3,
+        grid_center_d: DVec3,
+        scale_vox_d: f64,
+        count: usize,
+    ) -> (&'static str, f32) {
+        let s_d = scale_vox_d.max(1.0);
+        let dir = ray_dir.normalize_or_zero();
+        let dir_d = dir.as_dvec3();
+        let moon_r_d = Self::MOON_BASE_R as f64 * s_d;
+        let rel_orig_d = ray_orig_d - grid_center_d;
+        let hit_dist = self
+            .raycast_surface_vox_d(ray_orig_d, dir, grid_center_d, s_d)
+            .or_else(|| {
+                let oc = rel_orig_d;
+                let b = oc.dot(dir_d);
+                let c = oc.length_squared() - moon_r_d * moon_r_d;
+                let disc = b * b - c;
+                if disc < 0.0 {
+                    None
+                } else {
+                    let s = disc.sqrt();
+                    let t1 = -b - s;
+                    if t1 > 0.0 { Some(t1) } else { None }
+                }
+            });
+        let cam_dir = (rel_orig_d / rel_orig_d.length().max(1e-6)).as_vec3();
+        let cam_surf_r = self.surface_r_model_world(cam_dir) as f64 * s_d;
+        let cam_dist = (rel_orig_d.length() - cam_surf_r).max(2_000.0);
+        let travel_dist = hit_dist.unwrap_or(cam_dist * 1.4).max(1_500.0);
+        let target_world_d = ray_orig_d + dir_d * travel_dist;
+
+        let mut first_shape = 0u32;
+        let mut first_diam = 1000.0f32;
+
+        for k in 0..count.max(1) {
+            let shape = self.next_shape % 6;
+            self.next_shape = self.next_shape.wrapping_add(1);
+            let r_jitter = 0.84 + 0.36 * self.next_rand01(); // 840m .. 1,200m diameter (~1 km!)
+            let r_vox_d = (500.0 * r_jitter as f64).min(moon_r_d * 0.14).max(4.0);
+            let r_vox = r_vox_d as f32;
+            let r_model = (r_vox_d / s_d) as f32;
+
+            if k == 0 {
+                first_shape = shape;
+                first_diam = r_vox * 2.0;
+            }
+
+            let spread_r = if count > 1 { r_vox_d * 4.5 } else { 0.0 };
+            let ang = (k as f64) * std::f64::consts::TAU / (count.max(1) as f64)
+                + self.next_rand01() as f64 * 0.5;
+            let fwd_off = (r_vox_d * 5.0).min(travel_dist * 0.16).max(r_vox_d * 1.8);
+            let side_off = if count == 1 {
+                cam_right.as_dvec3() * (r_vox_d * 1.1) - cam_up.as_dvec3() * (r_vox_d * 0.85)
+            } else {
+                cam_right.as_dvec3() * (ang.cos() * spread_r)
+                    + cam_up.as_dvec3() * (ang.sin() * spread_r)
+            };
+            let spawn_world_d = ray_orig_d + dir_d * fwd_off + side_off;
+
+            let tgt_spread = if count > 1 {
+                let s = (travel_dist * 0.045).min(moon_r_d * 0.18);
+                cam_right.as_dvec3() * (ang.cos() * s) + cam_up.as_dvec3() * (ang.sin() * s)
+            } else {
+                DVec3::ZERO
+            };
+            let aim_vec = (target_world_d + tgt_spread) - spawn_world_d;
+            let aim_dist = aim_vec.length().max(1.0);
+            let aim_dir = aim_vec / aim_dist;
+
+            let flight_t = if count > 1 {
+                1.15 + 0.55 * self.next_rand01() as f64
+            } else {
+                1.35
+            };
+            let speed_vox = (aim_dist / flight_t).clamp(1_200.0, (s_d * 1.5).max(2_800_000.0));
+            let vel_model = ((aim_dir * speed_vox) / s_d).as_vec3();
+            let pos_model = ((spawn_world_d - grid_center_d) / s_d).as_vec3();
+
+            let rx = self.next_rand01() * std::f32::consts::TAU;
+            let ry = self.next_rand01() * std::f32::consts::TAU;
+            let rz = self.next_rand01() * std::f32::consts::TAU;
+            let quat = Quat::from_euler(glam::EulerRot::YXZ, ry, rx, rz);
+            let ang_vel = Vec3::new(
+                (self.next_rand01() - 0.5) * 4.2,
+                (self.next_rand01() - 0.5) * 4.2,
+                (self.next_rand01() - 0.5) * 4.2,
+            );
+            let seed = self.next_rand01() * 100.0;
+
+            let slot = self.alloc_body_slot(true);
+            self.bodies[slot] = MeteorBody {
+                active: true,
+                pos_model,
+                vel_model,
+                quat,
+                ang_vel,
+                radius_model: r_model,
+                radius_vox: r_vox,
+                shape_type: shape,
+                seed,
+                is_ejecta: false,
+                age: 0.0,
+                gravity_acc: (vel_model.length() * 0.06).min(0.08),
+            };
+        }
+
+        (Self::shape_name(first_shape), first_diam)
+    }
+
+    /// Fire 1 (or a salvo of N) ~1 km diameter irregular voxel meteorites along the aim ray!
+    /// Returns `(shape_name, diameter_vox)` of the first launched meteorite.
+    pub fn fire_meteorites(
+        &mut self,
+        ray_orig: Vec3,
+        ray_dir: Vec3,
+        cam_right: Vec3,
+        cam_up: Vec3,
+        grid_center: Vec3,
+        scale_vox: f32,
+        count: usize,
+    ) -> (&'static str, f32) {
+        self.fire_meteorites_d(
+            ray_orig.as_dvec3(),
+            ray_dir,
+            cam_right,
+            cam_up,
+            grid_center.as_dvec3(),
+            scale_vox as f64,
+            count,
+        )
+    }
+
+    pub fn step(&mut self, dt_frame: f32, scale_vox: f32) {
+        let dt = dt_frame.clamp(0.0, 0.05);
+        if dt <= 0.0 {
+            return;
+        }
+        self.time_total += dt;
+        if self.spin_enabled {
+            self.spin_y += 0.035 * dt;
+        }
+        if self.latest_impact_age >= 0.0 {
+            self.latest_impact_age += dt;
+        }
+        for c in &mut self.craters {
+            c.age += dt;
+        }
+
+        let mut pending_impacts: Vec<(Vec3, f32, f32, f32)> = Vec::new();
+        const SUBSTEPS: usize = 6;
+        let sub_dt = dt / SUBSTEPS as f32;
+        let spin_y = self.spin_y;
+        let rot_inv = Quat::from_rotation_y(-spin_y);
+        let catalog = shared_cratered_moon_catalog();
+        // Snapshot existing craters so impact check also detects crater floors & rims!
+        let craters_snap = self.craters.clone();
+
+        for i in 0..MAX_METEOR_BODIES {
+            if !self.bodies[i].active {
+                continue;
+            }
+            self.bodies[i].age += dt;
+            if self.bodies[i].age > 24.0 || self.bodies[i].pos_model.length() > 3.2 {
+                self.bodies[i].active = false;
+                continue;
+            }
+
+            for _ in 0..SUBSTEPS {
+                let b = &mut self.bodies[i];
+                let r_len = b.pos_model.length().max(1e-5);
+                let to_center = -b.pos_model / r_len;
+                let g = b.gravity_acc * (Self::MOON_BASE_R / r_len).powi(2).min(4.0);
+                b.vel_model += to_center * (g * sub_dt);
+                b.pos_model += b.vel_model * sub_dt;
+
+                let w_len = b.ang_vel.length();
+                if w_len > 1e-4 {
+                    let dq = Quat::from_axis_angle(b.ang_vel / w_len, w_len * sub_dt);
+                    b.quat = (dq * b.quat).normalize();
+                }
+
+                let cur_r = b.pos_model.length();
+                // Fast bounding-sphere gate before exact relief evaluation
+                if cur_r <= Self::MOON_BASE_R * 1.095 + b.radius_model * 1.5
+                    && b.pos_model.dot(b.vel_model) < 0.0
+                {
+                    let hit_dir_world = b.pos_model / cur_r.max(1e-6);
+                    let dir_loc = (rot_inv * hit_dir_world).normalize_or_zero();
+                    let mut surf_r = Self::MOON_BASE_R * (1.0 + catalog.eval_relief(dir_loc));
+                    for c in &craters_snap {
+                        surf_r += Self::eval_crater_delta_local(dir_loc, c);
+                    }
+                    surf_r = surf_r.max(0.20);
+                    let hit_r = surf_r + b.radius_model * 0.30;
+                    if cur_r <= hit_r {
+                        let r_m = b.radius_model;
+                        let r_v = b.radius_vox;
+                        let is_ej = b.is_ejecta;
+                        b.active = false;
+                        if !is_ej {
+                            pending_impacts.push((hit_dir_world, surf_r, r_m, r_v));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (hit_dir_world, surf_r, r_m, r_v) in pending_impacts {
+            // Transform world impact direction into Moon-local frame (undo spin_y)
+            let dir_local = (Quat::from_rotation_y(-self.spin_y) * hit_dir_world).normalize_or_zero();
+            // Hypervelocity 1 km impactor excavates a ~11-14 km diameter crater (~5.5-7 km radius)!
+            let mult = 10.5 + 3.5 * self.next_rand01();
+            let r_crater_model = (r_m * mult).clamp(0.0007, 0.30);
+            let ang_radius = (r_crater_model / surf_r.max(0.20)).clamp(0.0008, 0.36);
+            let depth_model = r_crater_model * 0.25;
+            let rim_model = r_crater_model * 0.092;
+            let seed = self.next_rand01() * 100.0;
+
+            if self.craters.len() >= MAX_BOMBARD_CRATERS {
+                self.craters.remove(0);
+            }
+            self.craters.push(BombardCrater {
+                dir_local,
+                ang_radius,
+                depth_model,
+                rim_model,
+                surface_r_model: surf_r,
+                age: 0.0,
+                seed,
+            });
+            self.total_impacts += 1;
+            self.latest_impact_dir = dir_local;
+            self.latest_impact_r_model = surf_r;
+            self.latest_impact_crater_r = r_crater_model;
+            self.latest_impact_age = 0.0;
+
+            // Spawn 5 glowing tumbling ballistic ejecta boulders bursting RIGHT out of the visible crater!
+            let up_n = hit_dir_world;
+            let t1 = up_n
+                .cross(if up_n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X })
+                .normalize();
+            let t2 = up_n.cross(t1);
+            let h_apex = r_crater_model * 2.4;
+            let flight_t = 4.2;
+            let g_ej = 8.0 * h_apex / (flight_t * flight_t);
+            let v_up_base = 4.0 * h_apex / flight_t;
+
+            for ek in 0..5 {
+                let phi = (ek as f32) * std::f32::consts::TAU / 5.0 + self.next_rand01() * 0.85;
+                let tang = t1 * phi.cos() + t2 * phi.sin();
+                let ej_r_m = r_m * (0.34 + 0.34 * self.next_rand01());
+                let ej_r_v = (ej_r_m * scale_vox).max(2.0);
+                let spd_var = 0.72 + 0.56 * self.next_rand01();
+                let vel = up_n * (v_up_base * spd_var) + tang * (v_up_base * (0.68 + 0.45 * self.next_rand01()));
+                let pos = up_n * (surf_r + ej_r_m * 1.25) + tang * (r_crater_model * 0.28);
+
+                let slot = self.alloc_body_slot(false);
+                // Don't overwrite an active player meteorite with an ejecta rock
+                if self.bodies[slot].active && !self.bodies[slot].is_ejecta {
+                    continue;
+                }
+                let sh = match ek % 4 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 4,
+                    _ => 5,
+                };
+                self.bodies[slot] = MeteorBody {
+                    active: true,
+                    pos_model: pos,
+                    vel_model: vel,
+                    quat: Quat::from_euler(
+                        glam::EulerRot::YXZ,
+                        self.next_rand01() * std::f32::consts::TAU,
+                        self.next_rand01() * std::f32::consts::TAU,
+                        self.next_rand01() * std::f32::consts::TAU,
+                    ),
+                    ang_vel: Vec3::new(
+                        (self.next_rand01() - 0.5) * 6.5,
+                        (self.next_rand01() - 0.5) * 6.5,
+                        (self.next_rand01() - 0.5) * 6.5,
+                    ),
+                    radius_model: ej_r_m,
+                    radius_vox: ej_r_v,
+                    shape_type: sh,
+                    seed: self.next_rand01() * 100.0,
+                    is_ejecta: true,
+                    age: 0.0,
+                    gravity_acc: g_ej,
+                };
+            }
+
+            let _ = r_v;
+        }
+    }
+
+    /// Pack state into GPU uniform buffer; returns `(BombardGpuData, active_body_count)`.
+    pub fn to_gpu(&self) -> (BombardGpuData, u32) {
+        let mut out = BombardGpuData::default();
+        let mut packed_bodies = 0usize;
+        for b in &self.bodies {
+            if b.active && packed_bodies < MAX_METEOR_BODIES {
+                out.body_pos_r[packed_bodies] = [
+                    b.pos_model.x,
+                    b.pos_model.y,
+                    b.pos_model.z,
+                    b.radius_model,
+                ];
+                out.body_quat[packed_bodies] = [b.quat.x, b.quat.y, b.quat.z, b.quat.w];
+                out.body_meta[packed_bodies] = [
+                    b.shape_type as f32,
+                    b.seed,
+                    b.age,
+                    if b.is_ejecta { 1.0 } else { 0.0 },
+                ];
+                packed_bodies += 1;
+            }
+        }
+        let nc = self.craters.len().min(MAX_BOMBARD_CRATERS);
+        for (i, c) in self.craters.iter().take(nc).enumerate() {
+            out.crater_dir_r[i] = [c.dir_local.x, c.dir_local.y, c.dir_local.z, c.ang_radius];
+            out.crater_info[i] = [c.depth_model, c.age, c.seed, c.rim_model];
+        }
+        out.header = [
+            self.spin_y,
+            packed_bodies as f32,
+            nc as f32,
+            self.time_total,
+        ];
+        (out, packed_bodies as u32)
+    }
+
+    /// Floating-Origin relative lighting & molten-crater glow parameters for `fragment.glsl` (palette 7.0).
+    /// Subtracts `origin_d` in full `f64` so crater glow stays sub-millimeter exact even on a 100B m star!
+    pub fn render_glow_params_rel(
+        &self,
+        grid_center_d: DVec3,
+        origin_d: DVec3,
+        scale_vox_d: f64,
+    ) -> ([[f32; 4]; 16], [[f32; 4]; 4], Vec3, f32, f32, f32) {
+        let mut pos_r = [[0.0f32; 4]; 16];
+        let mut heats = [[0.0f32; 4]; 4];
+        let rot = Quat::from_rotation_y(self.spin_y);
+
+        let start = self.craters.len().saturating_sub(16);
+        for (idx, c) in self.craters[start..].iter().enumerate() {
+            let world_dir = (rot * c.dir_local).as_dvec3();
+            let crater_r_m = (c.surface_r_model - c.depth_model * 0.40).max(0.20) as f64;
+            let rel_pos = (grid_center_d + world_dir * (crater_r_m * scale_vox_d) - origin_d).as_vec3();
+            let crater_r_vox = (c.ang_radius as f64 * c.surface_r_model as f64 * scale_vox_d).max(4.0) as f32;
+            pos_r[idx] = [rel_pos.x, rel_pos.y, rel_pos.z, crater_r_vox];
+            let flash = (c.age / 0.14).clamp(0.0, 1.0);
+            let cool = (-c.age * 0.065).exp();
+            heats[idx / 4][idx % 4] = (flash * cool).max(0.0);
+        }
+
+        let latest_pos = (grid_center_d
+            + (rot * self.latest_impact_dir).as_dvec3() * (self.latest_impact_r_model as f64 * scale_vox_d)
+            - origin_d)
+            .as_vec3();
+        let latest_crater_r_vox = (self.latest_impact_crater_r as f64 * scale_vox_d).max(8.0) as f32;
+        let (latest_heat, latest_dt) = if self.latest_impact_age >= 0.0 {
+            let dt = self.latest_impact_age;
+            let h = (dt / 0.12).clamp(0.0, 1.0) * (-dt * 0.35).exp();
+            (h, dt)
+        } else {
+            (0.0, 0.0)
+        };
+        (pos_r, heats, latest_pos, latest_crater_r_vox, latest_heat, latest_dt)
+    }
+
+    /// World-space lighting & molten-crater glow parameters for `fragment.glsl` (palette 7.0).
+    pub fn render_glow_params(
+        &self,
+        grid_center: Vec3,
+        scale_vox: f32,
+    ) -> ([[f32; 4]; 16], [[f32; 4]; 4], Vec3, f32, f32, f32) {
+        self.render_glow_params_rel(grid_center.as_dvec3(), DVec3::ZERO, scale_vox as f64)
+    }
+}
 
 /// GPU uniform buffer driving interactive Mode 6 (`MoonSandbox`) live positions,
 /// velocities, up to 8 cumulative permanent impacts, and 4 simultaneous independent
@@ -184,6 +923,7 @@ pub struct MoonSandboxState {
     pub vel_b: Vec3,
     pub spin_b: f32,
     pub scale_b: f32,
+    pub spin_enabled: bool,
 
     pub time_total: f32,
     pub has_impacted: bool,
@@ -246,6 +986,7 @@ impl MoonSandboxState {
             vel_b: Vec3::ZERO,
             spin_b: 0.0,
             scale_b: 1.0,
+            spin_enabled: true,
             time_total: 0.0,
             has_impacted: false,
             impact_count: 0,
@@ -282,7 +1023,9 @@ impl MoonSandboxState {
     }
 
     pub fn reset(&mut self) {
+        let keep_spin = self.spin_enabled;
         *self = Self::new();
+        self.spin_enabled = keep_spin;
     }
 
     /// Ray-sphere intersection returning nearest positive distance `t`.
@@ -460,21 +1203,23 @@ impl MoonSandboxState {
             }
         }
 
-        // Gentle idle planetary rotation; speeds up realistically after impact!
-        let spin_a_rate = if self.has_impacted {
-            0.06 + 0.14 * self.impact_energy.min(1.4)
-        } else {
-            0.05
-        };
-        let spin_b_rate = if self.has_impacted {
-            0.14 + 0.65 * self.impact_energy.min(1.4)
-        } else {
-            0.10
-        };
-        self.spin_a += spin_a_rate * dt_total;
-        self.spin_b += spin_b_rate * dt_total;
-        if self.has_impacted {
-            self.rot_a_z -= 0.055 * self.impact_energy.min(1.4) * dt_total;
+        // Gentle idle planetary rotation; speeds up realistically after impact (toggleable via `K`)
+        if self.spin_enabled {
+            let spin_a_rate = if self.has_impacted {
+                0.06 + 0.14 * self.impact_energy.min(1.4)
+            } else {
+                0.05
+            };
+            let spin_b_rate = if self.has_impacted {
+                0.14 + 0.65 * self.impact_energy.min(1.4)
+            } else {
+                0.10
+            };
+            self.spin_a += spin_a_rate * dt_total;
+            self.spin_b += spin_b_rate * dt_total;
+            if self.has_impacted {
+                self.rot_a_z -= 0.055 * self.impact_energy.min(1.4) * dt_total;
+            }
         }
 
         const SUBSTEPS: usize = 8;
@@ -807,16 +1552,17 @@ impl MoonSandboxState {
         }
     }
 
-    /// World-space positions `(impact_pos, moon_a_pos, moon_b_pos, moon_b_radius_vox, heat, dt, cumulative_wave_age)`
-    /// for fragment magma lighting, volumetric glow, and optical lens flare.
-    pub fn world_render_params(
+    /// Floating-Origin relative positions `(impact_pos, moon_a_pos, moon_b_pos, moon_b_radius_vox, heat, dt, cumulative_wave_age)`
+    /// for fragment magma lighting, volumetric glow, and optical lens flare (exact in `f64` up to 10^15 m!).
+    pub fn world_render_params_rel(
         &self,
-        grid_center: Vec3,
-        scale_vox: f32,
+        grid_center_d: DVec3,
+        origin_d: DVec3,
+        scale_vox_d: f64,
     ) -> (Vec3, Vec3, Vec3, f32, f32, f32, f32) {
-        let world_a = grid_center + self.pos_a * scale_vox;
-        let world_b = grid_center + self.pos_b * scale_vox;
-        let moon_b_r = scale_vox * Self::R_B * self.scale_b;
+        let world_a = (grid_center_d + self.pos_a.as_dvec3() * scale_vox_d - origin_d).as_vec3();
+        let world_b = (grid_center_d + self.pos_b.as_dvec3() * scale_vox_d - origin_d).as_vec3();
+        let moon_b_r = (scale_vox_d * Self::R_B as f64 * self.scale_b as f64) as f32;
         if !self.has_impacted {
             return (world_a, world_a, world_b, moon_b_r, 0.0, 0.0, 0.0);
         }
@@ -824,19 +1570,27 @@ impl MoonSandboxState {
         let crater_dir = Quat::from_rotation_z(self.rot_a_z)
             * Quat::from_rotation_y(self.spin_a)
             * self.imp_loc_a;
-        let world_imp = grid_center + (self.pos_a + crater_dir * 0.32) * scale_vox;
+        let world_imp = (grid_center_d + (self.pos_a + crater_dir * 0.32).as_dvec3() * scale_vox_d - origin_d).as_vec3();
         let flash = (dt / 0.22).clamp(0.0, 1.0);
-        // Keep residual volcanic heat warm across repeated smashes so old craters never flash dark!
         let residual = if self.impact_count > 1 { 0.48 } else { 0.0 };
         let cool = (-dt * 0.09).exp();
         let heat = ((flash * cool * self.impact_energy.clamp(0.55, 1.35)).max(residual)).clamp(0.0, 1.25);
-        // After 2nd+ hit, pass large cumulative wave age so ALL prior craters & fissures stay lit!
         let cum_wave = if self.impact_count > 1 {
             8.0
         } else {
             self.first_impact_age.max(dt)
         };
         (world_imp, world_a, world_b, moon_b_r, heat, dt, cum_wave)
+    }
+
+    /// World-space positions `(impact_pos, moon_a_pos, moon_b_pos, moon_b_radius_vox, heat, dt, cumulative_wave_age)`
+    /// for fragment magma lighting, volumetric glow, and optical lens flare.
+    pub fn world_render_params(
+        &self,
+        grid_center: Vec3,
+        scale_vox: f32,
+    ) -> (Vec3, Vec3, Vec3, f32, f32, f32, f32) {
+        self.world_render_params_rel(grid_center.as_dvec3(), DVec3::ZERO, scale_vox as f64)
     }
 }
 
@@ -1260,19 +2014,21 @@ impl LunarCatalog {
             a.max(b) + h * h * k * 0.25
         };
 
-        // 4-octave planetary highland terrain: continental plateaus + ridged lunar mountain chains + rocky regolith
+        // 5-octave planetary highland terrain: exact parity with `lunar_bake_base.comp`!
         let s = self.noise_seed;
         let n1 = lunar_noise3(n * 3.1 + Vec3::new(1.3, 2.7, 0.9), s);
         let r2 = 1.0 - lunar_noise3(n * 7.4 + Vec3::new(4.1, -1.8, 3.2), s ^ 0x1357_9BDF).abs();
         let r3 = 1.0 - lunar_noise3(n * 16.5 + Vec3::new(-2.9, 5.4, -4.1), s ^ 0x2468_ACE0).abs();
-        let n4 = lunar_noise3(n * 34.0 + Vec3::new(7.2, -6.1, 2.5), s ^ 0x55AA_33CC);
+        let n4 = lunar_noise3(n * 36.0 + Vec3::new(7.2, -6.1, 2.5), s ^ 0x55AA_33CC);
+        let n5 = lunar_noise3(n * 78.0 + Vec3::new(-5.1, 3.8, -6.4), s ^ 0x9933_CC55);
 
         // Concentrate ridged mountain belts in highlands (n1 > 0) while leaving maria smoother
-        let highland_mask = ((n1 + 0.35) / 1.15).clamp(0.18, 1.0);
+        let highland_mask = ((n1 + 0.35) * 0.8695).clamp(0.18, 1.0);
         let mut disp = (n1 * 0.0115
             + (r2 * r2 - 0.38) * 0.0085 * highland_mask
             + (r3 * r3 - 0.38) * 0.0038 * highland_mask
-            + n4 * 0.0017)
+            + n4 * 0.0016
+            + n5 * 0.00075)
             * self.relief_scale;
 
         let cell_idx = Self::cell_index(n);
@@ -1286,7 +2042,7 @@ impl LunarCatalog {
 
             // Subtle polygonal / rocky rim irregularity on medium & large craters
             let eff_r = if c.rim_warp > 0.0 {
-                let freq = (1.9 / c.radius).clamp(7.0, 28.0);
+                let freq = (1.9 / c.radius).clamp(7.0, 32.0);
                 let rw = lunar_noise3(n * freq + c.dir * 5.3, c.seed);
                 c.radius * (1.0 + rw * c.rim_warp)
             } else {
@@ -1345,6 +2101,28 @@ impl LunarCatalog {
 
         disp.clamp(self.clamp_min, self.clamp_max)
     }
+}
+
+static SHARED_CRATERED_MOON_CATALOG: std::sync::OnceLock<LunarCatalog> = std::sync::OnceLock::new();
+
+fn shared_cratered_moon_catalog() -> &'static LunarCatalog {
+    SHARED_CRATERED_MOON_CATALOG.get_or_init(|| {
+        let mut seed: u64 = 0x4C55_4E41_525F_3232; // "LUNAR_22"
+        let mut next_f32 = || -> f32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+        LunarCatalog::generate(
+            [4, 24, 110, 302, 660],
+            1.15,
+            -0.085,
+            0.072,
+            0x4C55_4E41,
+            &mut next_f32,
+        )
+    })
 }
 
 /// 5. Infinite-Resolution Analytic Planetary Cratered Moon
@@ -2111,6 +2889,12 @@ pub fn build_preset_mesh(preset: PolyModelPreset) -> PolyMesh {
             m.preset = PolyModelPreset::MoonSandbox;
             m
         }
+        PolyModelPreset::LunarBombardment => {
+            let mut m = build_cratered_moon();
+            m.name = "Lunar Bombardment (1km Meteors)".to_string();
+            m.preset = PolyModelPreset::LunarBombardment;
+            m
+        }
         PolyModelPreset::CustomObj => build_cratered_moon(),
     }
 }
@@ -2133,6 +2917,9 @@ pub struct MeshVoxelizerAnimation {
     lunar_crater_count_b: u32,
     analytic_skip_tris: u32,
     sandbox_buffer: Subbuffer<SandboxGpuData>,
+    bombard_buffer: Subbuffer<BombardGpuData>,
+    bombard_active_bodies: u32,
+    bombard_crater_sig: u64,
     dummy_u32_buffer: Subbuffer<[u32]>,
     dummy_uvec4_buffer: Subbuffer<[[u32; 4]]>,
     tri_count: u32,
@@ -2141,6 +2928,7 @@ pub struct MeshVoxelizerAnimation {
     preset: PolyModelPreset,
     scale_mul: f32,
     explicit_radius_voxels: Option<f32>,
+    rotation_time_override: Option<f32>,
 
     // Cached descriptor sets keyed by chunks_buffer pointer + mesh generation
     cached_stage_ds: Option<(usize, Arc<DescriptorSet>)>,
@@ -2192,6 +2980,21 @@ impl MeshVoxelizerAnimation {
         )
         .expect("Failed to create sandbox uniform buffer");
 
+        let bombard_buffer = Buffer::from_data(
+            memory_allocator.clone(),
+            BufferCreateInfo {
+                usage: BufferUsage::UNIFORM_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            BombardGpuData::default(),
+        )
+        .expect("Failed to create bombard uniform buffer");
+
         let dummy_u32_buffer = Buffer::from_iter(
             memory_allocator.clone(),
             BufferCreateInfo {
@@ -2237,6 +3040,9 @@ impl MeshVoxelizerAnimation {
             lunar_crater_count_b,
             analytic_skip_tris: initial_mesh.analytic_skip_tris,
             sandbox_buffer,
+            bombard_buffer,
+            bombard_active_bodies: 0,
+            bombard_crater_sig: 0,
             dummy_u32_buffer,
             dummy_uvec4_buffer,
             tri_count: initial_mesh.triangles.len() as u32,
@@ -2245,6 +3051,7 @@ impl MeshVoxelizerAnimation {
             preset: initial_mesh.preset,
             scale_mul: 1.0,
             explicit_radius_voxels: None,
+            rotation_time_override: None,
             cached_stage_ds: None,
             cached_vox_ds: None,
             mesh_generation: 1,
@@ -2402,6 +3209,45 @@ impl MeshVoxelizerAnimation {
         &self.sandbox_buffer
     }
 
+    pub fn bombard_buffer(&self) -> &Subbuffer<BombardGpuData> {
+        &self.bombard_buffer
+    }
+
+    pub fn bombard_active_bodies(&self) -> u32 {
+        self.bombard_active_bodies
+    }
+
+    pub fn bombard_crater_sig(&self) -> u64 {
+        self.bombard_crater_sig
+    }
+
+    pub fn set_bombard_data(&mut self, data: &BombardGpuData, active_bodies: u32) {
+        self.bombard_active_bodies = active_bodies.min(MAX_METEOR_BODIES as u32);
+        // Fast FNV-1a signature over spin_y + crater list (used by Persistent Toroidal Clipmap cache!)
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u32| {
+            h ^= v as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        mix(data.header[0].to_bits());
+        mix(data.header[2].to_bits());
+        for c in &data.crater_dir_r {
+            for &f in c {
+                mix(f.to_bits());
+            }
+        }
+        for c in &data.crater_info {
+            // Skip age (c[1]) so cooling craters don't invalidate voxel geometry cache!
+            mix(c[0].to_bits());
+            mix(c[2].to_bits());
+            mix(c[3].to_bits());
+        }
+        self.bombard_crater_sig = h;
+        if let Ok(mut guard) = self.bombard_buffer.write() {
+            *guard = *data;
+        }
+    }
+
     pub fn compute_model_matrix_array(&self, dims: &WorldDimensions, time: f32) -> [[f32; 4]; 4] {
         self.compute_model_matrix(dims, time).to_cols_array_2d()
     }
@@ -2424,6 +3270,11 @@ impl MeshVoxelizerAnimation {
         self.explicit_radius_voxels = radius.map(|r| r.max(8.0));
     }
 
+    /// Override the time used for rigid planetary spin / orbital sweep (lets user stop rotation via `K`).
+    pub fn set_rotation_time(&mut self, rot_time: Option<f32>) {
+        self.rotation_time_override = rot_time;
+    }
+
     /// Update the live interactive sandbox GPU uniform buffer (zero reallocation!).
     pub fn set_sandbox_data(&self, data: &SandboxGpuData) {
         if let Ok(mut guard) = self.sandbox_buffer.write() {
@@ -2444,22 +3295,17 @@ impl MeshVoxelizerAnimation {
         (Vec3::new(wx * 0.5, wy * 0.5, wz * 0.5), scale_vox)
     }
 
-    /// Compute exact 3D voxel-space positions of the Moon Collision impact crater, Moon A center,
-    /// Moon B center (and Moon B's live scaled radius), plus current voxel scale radius.
-    pub fn collision_impact_world_pos(
+    /// Compute Floating-Origin relative 3D positions of the Moon Collision impact crater, Moon A center,
+    /// Moon B center (and Moon B's live scaled radius), exact in `f64` up to 10^15 m!
+    pub fn collision_impact_world_pos_rel(
         &self,
-        dims: &WorldDimensions,
         time: f32,
+        grid_center_d: DVec3,
+        origin_d: DVec3,
+        scale_vox_d: f64,
     ) -> (Vec3, Vec3, Vec3, f32, f32) {
-        let model_mat = self.compute_model_matrix(dims, time);
-        let wx = (dims.size_x * 32) as f32;
-        let wy = (dims.size_y * 32) as f32;
-        let wz = (dims.size_z * 32) as f32;
-        let min_dim = wx.min(wy).min(wz);
-        let scale_vox = match self.explicit_radius_voxels {
-            Some(r) => r.max(8.0),
-            None => (min_dim * 0.34 * self.scale_mul).max(8.0),
-        };
+        let rot_t = self.rotation_time_override.unwrap_or(time);
+        let rot = Quat::from_rotation_y(rot_t * 0.065) * Quat::from_rotation_x(0.11);
 
         const CYCLE_LEN: f32 = 20.0;
         const IMPACT_T: f32 = 3.2;
@@ -2495,17 +3341,33 @@ impl MeshVoxelizerAnimation {
             let s = u * u * (3.0 - 2.0 * u);
             1.0 + (0.82 - 1.0) * s
         };
-        let moon_b_radius_vox = scale_vox * 0.20 * smooth_shrink;
+        let moon_b_radius_vox = (scale_vox_d * 0.20 * smooth_shrink as f64) as f32;
 
-        // Track the rotated impact crater surface point on Moon A (slow heavy planetary rotation)
         let crater_dir = Quat::from_rotation_z(-0.065 * dt)
             * Quat::from_rotation_y((0.08 + 0.16) * dt)
             * n_imp;
         let local_imp = pos_a + crater_dir * 0.32;
-        let world_imp = model_mat.transform_point3(local_imp);
-        let world_moon_a = model_mat.transform_point3(pos_a);
-        let world_moon_b = model_mat.transform_point3(pos_b);
-        (world_imp, world_moon_a, world_moon_b, moon_b_radius_vox, scale_vox)
+        let xform = |p: Vec3| -> Vec3 {
+            (grid_center_d + (rot * p).as_dvec3() * scale_vox_d - origin_d).as_vec3()
+        };
+        (
+            xform(local_imp),
+            xform(pos_a),
+            xform(pos_b),
+            moon_b_radius_vox,
+            scale_vox_d as f32,
+        )
+    }
+
+    /// Compute exact 3D voxel-space positions of the Moon Collision impact crater, Moon A center,
+    /// Moon B center (and Moon B's live scaled radius), plus current voxel scale radius.
+    pub fn collision_impact_world_pos(
+        &self,
+        dims: &WorldDimensions,
+        time: f32,
+    ) -> (Vec3, Vec3, Vec3, f32, f32) {
+        let (center, scale_vox) = self.sandbox_grid_transform(dims);
+        self.collision_impact_world_pos_rel(time, center.as_dvec3(), DVec3::ZERO, scale_vox as f64)
     }
 
     /// Compute minimum chunk grid dimensions `(rd_xz, rd_y)` guaranteed to contain the full
@@ -2543,16 +3405,17 @@ impl MeshVoxelizerAnimation {
         let center_y = (wy * 0.51).clamp(lo_y, hi_y);
         let bob_amp = ((wy * 0.5 - scale * 1.22 - 6.0).max(0.0)) * 0.35;
 
+        let rot_t = self.rotation_time_override.unwrap_or(time);
         let (pos, rot) = match self.preset {
             PolyModelPreset::CrateredMoon => {
                 // Slow planetary spin on a 23-degree tilted axis + gentle orbital float
                 // so every crater rim, bowl, and central peak catches raking studio shadows
-                let px = wx * 0.5 + (time * 0.35).cos() * orbit_x * 0.30;
-                let pz = wz * 0.5 + (time * 0.28).sin() * orbit_z * 0.30;
-                let py = center_y + (time * 0.55).sin() * bob_amp * 0.45;
+                let px = wx * 0.5 + (rot_t * 0.35).cos() * orbit_x * 0.30;
+                let pz = wz * 0.5 + (rot_t * 0.28).sin() * orbit_z * 0.30;
+                let py = center_y + (rot_t * 0.55).sin() * bob_amp * 0.45;
 
                 let tilt = Quat::from_rotation_z(0.40) * Quat::from_rotation_x(0.18);
-                let spin = Quat::from_rotation_y(time * 0.42);
+                let spin = Quat::from_rotation_y(rot_t * 0.42);
                 (Vec3::new(px, py, pz), tilt * spin)
             }
             PolyModelPreset::MoonCollision => {
@@ -2560,22 +3423,22 @@ impl MeshVoxelizerAnimation {
                 let px = wx * 0.5;
                 let pz = wz * 0.5;
                 let py = wy * 0.5;
-                let q = Quat::from_rotation_y(time * 0.065) * Quat::from_rotation_x(0.11);
+                let q = Quat::from_rotation_y(rot_t * 0.065) * Quat::from_rotation_x(0.11);
                 (Vec3::new(px, py, pz), q)
             }
-            PolyModelPreset::MoonSandbox => {
-                // Fixed world-aligned frame so sandbox picking stays crisp and exact!
+            PolyModelPreset::MoonSandbox | PolyModelPreset::LunarBombardment => {
+                // Fixed world-aligned frame so ray-picking & ballistic targeting stay 1:1 exact!
                 (Vec3::new(wx * 0.5, wy * 0.5, wz * 0.5), Quat::IDENTITY)
             }
             PolyModelPreset::CustomObj => {
                 // Custom OBJ: graceful orbit + 3-axis tumbling rotation
-                let px = wx * 0.5 + (time * 0.65).cos() * orbit_x * 0.65;
-                let pz = wz * 0.5 + (time * 0.52).sin() * orbit_z * 0.65;
-                let py = center_y + (time * 0.95).sin() * bob_amp;
+                let px = wx * 0.5 + (rot_t * 0.65).cos() * orbit_x * 0.65;
+                let pz = wz * 0.5 + (rot_t * 0.52).sin() * orbit_z * 0.65;
+                let py = center_y + (rot_t * 0.95).sin() * bob_amp;
 
-                let q = Quat::from_rotation_y(time * 0.85)
-                    * Quat::from_rotation_x(time * 0.53 + 0.35)
-                    * Quat::from_rotation_z((time * 0.41).sin() * (PI * 0.25));
+                let q = Quat::from_rotation_y(rot_t * 0.85)
+                    * Quat::from_rotation_x(rot_t * 0.53 + 0.35)
+                    * Quat::from_rotation_z((rot_t * 0.41).sin() * (PI * 0.25));
                 (Vec3::new(px, py, pz), q)
             }
         };

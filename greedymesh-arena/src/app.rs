@@ -3117,6 +3117,7 @@ impl ApplicationHandler for App {
                         let res = sparse.voxelize_and_mesh_lod(vox, dims, time, solid, deform, lod_cfg);
                         self.last_floating_origin_d = res.floating_origin_d;
                         self.last_base_lod = res.base_lod;
+                        self.last_mdi = res.mdi;
                         self.last_voxelize_ms = res.vox_time.as_secs_f64() * 1000.0;
                         self.cached_solid_voxels = res.solid_voxels;
                         self.cached_active_chunks = res.active_chunks;
@@ -3151,6 +3152,7 @@ impl ApplicationHandler for App {
                             buffers.total_quads,
                         );
                         self.world_buffers = Some(buffers);
+                        self.last_mdi = None;
                     }
                     self.bench.end_phase_animation();
 
@@ -3191,6 +3193,7 @@ impl ApplicationHandler for App {
                             buffers.total_quads,
                         );
                         self.world_buffers = Some(buffers);
+                        self.last_mdi = None;
                     }
                     self.bench.end_phase_animation();
 

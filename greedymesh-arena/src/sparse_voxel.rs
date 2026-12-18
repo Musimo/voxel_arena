@@ -276,6 +276,7 @@ struct ClipmapCacheState {
     base_lod: u32,
     crater_sig: u64,
     build_cam_dir: glam::DVec3,
+    build_cam_r: f64,
     floating_origin_d: glam::DVec3,
     min_cs: [glam::I64Vec3; CLIPMAP_NUM_LODS],
     hole_mins: [glam::I64Vec3; CLIPMAP_NUM_LODS],
@@ -296,6 +297,7 @@ impl Default for ClipmapCacheState {
             base_lod: 0,
             crater_sig: 0,
             build_cam_dir: glam::DVec3::Y,
+            build_cam_r: 0.0,
             floating_origin_d: glam::DVec3::ZERO,
             min_cs: [glam::I64Vec3::ZERO; CLIPMAP_NUM_LODS],
             hole_mins: [glam::I64Vec3::ZERO; CLIPMAP_NUM_LODS],
@@ -1795,8 +1797,15 @@ impl SparseVoxelPipeline {
         };
         let cur_crater_sig = if deform_mode == 7 { vox.bombard_crater_sig() } else { 0 };
         let cur_cam_d = lod.map(|c| c.cam_vox_d).unwrap_or(glam::DVec3::ZERO);
-        let cur_cam_dir = (cur_cam_d - model_center_d).normalize_or_zero();
+        let cur_cam_vec = cur_cam_d - model_center_d;
+        let cur_cam_r = cur_cam_vec.length();
+        let cur_cam_dir = cur_cam_vec.normalize_or_zero();
         let cur_frustum = lod.and_then(|c| c.frustum);
+
+        let r_inner_est = scale_vox_d * 0.80;
+        let cur_hor_ang = (r_inner_est / cur_cam_r.max(r_inner_est)).clamp(-1.0, 1.0).acos();
+        let build_hor_ang = (r_inner_est / self.clipmap_cache.build_cam_r.max(r_inner_est)).clamp(-1.0, 1.0).acos();
+        let horizon_ok = (cur_hor_ang - build_hor_ang) <= 0.045;
 
         let cache_key_matches = can_persist
             && self.clipmap_cache.valid
@@ -1808,6 +1817,7 @@ impl SparseVoxelPipeline {
             && self.clipmap_cache.clip_half == lod_clip_half
             && self.clipmap_cache.base_lod == lod_base
             && self.clipmap_cache.crater_sig == cur_crater_sig
+            && horizon_ok
             && cur_cam_dir.dot(self.clipmap_cache.build_cam_dir) > 0.9992; // <= ~0.04 rad from horizon build
 
         let frustum_same = match (self.clipmap_cache.last_frustum, cur_frustum) {
@@ -2561,6 +2571,7 @@ impl SparseVoxelPipeline {
         if can_persist && !overflowed {
             if !used_delta {
                 self.clipmap_cache.build_cam_dir = cur_cam_dir;
+                self.clipmap_cache.build_cam_r = cur_cam_r;
             }
             self.clipmap_cache.valid = true;
             self.clipmap_cache.preset_key = cur_preset_key;

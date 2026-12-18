@@ -304,6 +304,10 @@ float sampleShadowMapVSM(vec3 sample_pos, int ci) {
     float p = variance / (variance + diff * diff);
     p = clamp(p, 0.0, 1.0);
     p = pow(p, 2.0);
+    if (ci == NUM_CASCADES - 1) {
+        float border = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+        p = mix(1.0, p, smoothstep(0.0, 0.04, border));
+    }
     return p;
 }
 

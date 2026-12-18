@@ -38,7 +38,8 @@ layout(std430, set = 0, binding = 2) writeonly buffer IndirectCmds {
 layout(std430, set = 0, binding = 3) buffer CullCounters {
     // [0] = pass1/shadow draw_count, [1] = occluded_count, [2] = pass2 draw_count,
     // [3] = pass1/shadow quads, [4] = pass2 quads, [5] = occluded quads,
-    // [6..8] = indirect dispatch for pass 2 cull
+    // [6..8] = indirect dispatch for pass 2 cull,
+    // [16..23] = Pass-1 front-to-back distance bucket draw counts (8 log buckets!)
     uint counters[];
 };
 
@@ -51,11 +52,32 @@ layout(set = 0, binding = 5) uniform sampler2D hiz_pyramid;
 layout(std140, set = 0, binding = 6) uniform CullParams {
     mat4 cur_vp;           // mode 0: light_space_matrix; mode 1/2: proj * view_rel
     mat4 prev_vp;          // mode 1: prev_proj * prev_view_rel; mode 2: cur_vp
-    vec4 cam_or_origin;    // mode 0: shadow_origin.xyz; mode 1/2: cam_rel.xyz
+    vec4 cam_or_origin;    // mode 0: shadow_origin.xyz; mode 1/2: cam_rel.xyz, .w = bucket_base_dist
     vec4 dir_or_delta;     // mode 0: sun_dir.xyz; mode 1: (cur_origin - prev_origin).xyz
-    uvec4 meta;            // .x = unused, .y = draw_meta_count, .z = max_cmds, .w = unused
+    uvec4 meta;            // .x = unused, .y = draw_meta_count, .z = max_cmds (per bucket when .w==1), .w = use_buckets
     vec4 hiz_info;         // .x = hiz_w, .y = hiz_h, .z = max_mip, .w = depth_eps
 } cp;
+
+void unpack_chunk_aabb(vec4 cpos, uint packed_w, out vec3 bmin, out vec3 bmax) {
+    float vs = (cpos.w > 0.5) ? cpos.w : 1.0;
+    if ((packed_w & (1u << 27u)) != 0u) {
+        vec3 lo = vec3(
+            float(((packed_w >> 3u)  & 15u) * 2u),
+            float(((packed_w >> 7u)  & 15u) * 2u),
+            float(((packed_w >> 11u) & 15u) * 2u)
+        );
+        vec3 hi = vec3(
+            float((((packed_w >> 15u) & 15u) + 1u) * 2u),
+            float((((packed_w >> 19u) & 15u) + 1u) * 2u),
+            float((((packed_w >> 23u) & 15u) + 1u) * 2u)
+        );
+        bmin = cpos.xyz + lo * vs;
+        bmax = cpos.xyz + hi * vs;
+    } else {
+        bmin = cpos.xyz;
+        bmax = cpos.xyz + vec3(32.0 * vs);
+    }
+}
 
 const vec3 FACE_NORMALS[6] = vec3[](
     vec3( 1.0,  0.0,  0.0),
@@ -66,7 +88,7 @@ const vec3 FACE_NORMALS[6] = vec3[](
     vec3( 0.0,  0.0, -1.0)
 );
 
-bool aabb_in_clip_frustum(mat4 vp, vec3 bmin, vec3 bmax) {
+bool aabb_in_clip_frustum(mat4 vp, vec3 bmin, vec3 bmax, bool is_rev_inf) {
     uint out_l = 0u, out_r = 0u, out_b = 0u, out_t = 0u, out_n = 0u, out_f = 0u;
     for (uint i = 0u; i < 8u; ++i) {
         vec3 p = vec3(
@@ -79,18 +101,25 @@ bool aabb_in_clip_frustum(mat4 vp, vec3 bmin, vec3 bmax) {
         if (c.x >  c.w) out_r++;
         if (c.y < -c.w) out_b++;
         if (c.y >  c.w) out_t++;
-        if (c.z <  0.0) out_n++;
-        if (c.z >  c.w) out_f++;
+        if (is_rev_inf) {
+            // Reversed-Z Infinite Far: near plane is c.z == c.w (behind/past near => c.z > c.w); no far plane!
+            if (c.z > c.w) out_n++;
+        } else {
+            // Standard 0..1 ortho shadow frustum
+            if (c.z < 0.0) out_n++;
+            if (c.z > c.w) out_f++;
+        }
     }
     return !(out_l == 8u || out_r == 8u || out_b == 8u || out_t == 8u || out_n == 8u || out_f == 8u);
 }
 
-// Conservative Hi-Z occlusion test (returns true ONLY when 100% hidden behind Hi-Z occluders!).
+// Conservative Reversed-Z Hi-Z occlusion test (1.0=near, 0.0=infinite far).
+// Returns true ONLY when the closest corner (`max_z`) is strictly farther than the farthest occluder (`hiz_min`).
 // When `offscreen_as_occluded` is true (Pass 1), boxes outside prev frame's screen go to Pass 2 check.
 bool aabb_is_hiz_occluded(mat4 vp, vec3 bmin, vec3 bmax, bool offscreen_as_occluded) {
     vec2 min_uv = vec2( 1e9);
     vec2 max_uv = vec2(-1e9);
-    float min_z = 1e9;
+    float max_z = 0.0;
     for (uint i = 0u; i < 8u; ++i) {
         vec3 p = vec3(
             ((i & 1u) != 0u) ? bmax.x : bmin.x,
@@ -98,15 +127,15 @@ bool aabb_is_hiz_occluded(mat4 vp, vec3 bmin, vec3 bmax, bool offscreen_as_occlu
             ((i & 4u) != 0u) ? bmax.z : bmin.z
         );
         vec4 c = vp * vec4(p, 1.0);
-        if (c.w <= 1e-4 || c.z <= 0.0) {
-            // Intersects or crosses near plane -> conservatively visible!
+        if (c.w <= 1e-4 || c.z >= c.w) {
+            // Intersects or crosses near plane (ndc.z >= 1.0) -> conservatively visible!
             return false;
         }
         vec3 ndc = c.xyz / c.w;
         vec2 uv = ndc.xy * 0.5 + 0.5;
         min_uv = min(min_uv, uv);
         max_uv = max(max_uv, uv);
-        min_z = min(min_z, ndc.z);
+        max_z = max(max_z, ndc.z);
     }
     if (max_uv.x <= 0.0 || min_uv.x >= 1.0 || max_uv.y <= 0.0 || min_uv.y >= 1.0) {
         return offscreen_as_occluded;
@@ -122,9 +151,10 @@ bool aabb_is_hiz_occluded(mat4 vp, vec3 bmin, vec3 bmax, bool offscreen_as_occlu
     float d10 = textureLod(hiz_pyramid, vec2(max_uv.x, min_uv.y), mip).r;
     float d01 = textureLod(hiz_pyramid, vec2(min_uv.x, max_uv.y), mip).r;
     float d11 = textureLod(hiz_pyramid, vec2(max_uv.x, max_uv.y), mip).r;
-    float hiz_max = max(max(d00, d10), max(d01, d11));
+    float hiz_min = min(min(d00, d10), min(d01, d11));
 
-    return (min_z > hiz_max + cp.hiz_info.w);
+    // Scale-invariant relative margin (`hiz_info.w = 1e-4`) works identically from 0.15m to 10^15m!
+    return (max_z < hiz_min * (1.0 - cp.hiz_info.w));
 }
 
 void emit_cmd(uint out_slot, uint first_instance, uint instance_count) {
@@ -146,6 +176,11 @@ void main() {
             counters[6] = 0u;
             counters[7] = 1u;
             counters[8] = 1u;
+            if (cp.meta.w != 0u) {
+                for (uint b = 0u; b < 8u; ++b) {
+                    counters[16u + b] = 0u;
+                }
+            }
         }
         return;
     }
@@ -170,9 +205,19 @@ void main() {
 
         vec4 cpos = chunk_positions[d.z];
         float vs = (cpos.w > 0.5) ? cpos.w : 1.0;
-        vec3 bmin = cpos.xyz - cp.cam_or_origin.xyz;
-        vec3 bmax = bmin + vec3(32.0 * vs);
-        if (!aabb_in_clip_frustum(cp.cur_vp, bmin, bmax)) return;
+        vec3 bmin, bmax;
+        unpack_chunk_aabb(cpos, d.w, bmin, bmax);
+        bmin -= cp.cam_or_origin.xyz;
+        bmax -= cp.cam_or_origin.xyz;
+
+        // Skip sub-texel chunks deep inside a finer inner shadow cascade (already covered at 15x-250x resolution!)
+        float inner_r = cp.hiz_info.x;
+        float texel_w = cp.hiz_info.y;
+        if (inner_r > 0.0 && (32.0 * vs) < texel_w * 1.8) {
+            vec3 mid = 0.5 * (bmin + bmax);
+            if (length(mid) + (32.0 * vs) * 2.0 < inner_r) return;
+        }
+        if (!aabb_in_clip_frustum(cp.cur_vp, bmin, bmax, false)) return;
 
         uint slot = atomicAdd(counters[0], 1u);
         if (slot < cp.meta.z) {
@@ -190,12 +235,11 @@ void main() {
         uint face = d.w & 7u;
 
         vec4 cpos = chunk_positions[d.z];
-        float vs = (cpos.w > 0.5) ? cpos.w : 1.0;
-        vec3 bmin = cpos.xyz;
-        vec3 bmax = bmin + vec3(32.0 * vs);
+        vec3 bmin, bmax;
+        unpack_chunk_aabb(cpos, d.w, bmin, bmax);
         vec3 cam = cp.cam_or_origin.xyz;
 
-        // Exact conservative per-chunk-face backface cull (identical half-space to vertex.glsl!)
+        // Exact conservative per-chunk-face backface cull using TIGHT AABB!
         if (face == 0u && cam.x <= bmin.x) return;
         if (face == 1u && cam.x >= bmax.x) return;
         if (face == 2u && cam.y <= bmin.y) return;
@@ -203,8 +247,8 @@ void main() {
         if (face == 4u && cam.z <= bmin.z) return;
         if (face == 5u && cam.z >= bmax.z) return;
 
-        // Exact tight 6-plane current-frame frustum cull
-        if (!aabb_in_clip_frustum(cp.cur_vp, bmin, bmax)) return;
+        // Exact tight 5-plane Reversed-Z Infinite Far frustum cull
+        if (!aabb_in_clip_frustum(cp.cur_vp, bmin, bmax, true)) return;
 
         // Previous-frame Hi-Z occlusion test (reprojected across Floating-Origin shift!)
         if (mpc.has_hiz != 0u) {
@@ -219,10 +263,24 @@ void main() {
             }
         }
 
-        uint slot = atomicAdd(counters[0], 1u);
-        if (slot < cp.meta.z) {
-            emit_cmd(slot, d.x, d.y);
-            atomicAdd(counters[3], d.y);
+        if (cp.meta.w != 0u) {
+            // 8 logarithmic Front-to-Back distance buckets -> maximizes hardware Early-Z rejection!
+            vec3 closest = clamp(cam, bmin, bmax);
+            float dist = length(closest - cam);
+            float base_d = max(cp.cam_or_origin.w, 32.0);
+            uint bucket = (dist <= base_d) ? 0u : min(uint(floor(log2(dist / base_d))) + 1u, 7u);
+            uint bslot = atomicAdd(counters[16u + bucket], 1u);
+            if (bslot < cp.meta.z) {
+                emit_cmd(bucket * cp.meta.z + bslot, d.x, d.y);
+                atomicAdd(counters[0], 1u);
+                atomicAdd(counters[3], d.y);
+            }
+        } else {
+            uint slot = atomicAdd(counters[0], 1u);
+            if (slot < cp.meta.z) {
+                emit_cmd(slot, d.x, d.y);
+                atomicAdd(counters[3], d.y);
+            }
         }
         return;
     }
@@ -236,9 +294,8 @@ void main() {
         if (d.y == 0u) return;
 
         vec4 cpos = chunk_positions[d.z];
-        float vs = (cpos.w > 0.5) ? cpos.w : 1.0;
-        vec3 bmin = cpos.xyz;
-        vec3 bmax = bmin + vec3(32.0 * vs);
+        vec3 bmin, bmax;
+        unpack_chunk_aabb(cpos, d.w, bmin, bmax);
 
         if (aabb_is_hiz_occluded(cp.cur_vp, bmin, bmax, false)) {
             return;

@@ -63,6 +63,7 @@ struct HizPyramid {
     mip_count: u32,
     full_view: Arc<ImageView>,
     mip_views: Vec<Arc<ImageView>>,
+    dummy_mips: [Arc<ImageView>; 4],
     initialized: bool,
 }
 
@@ -76,8 +77,9 @@ impl HizPyramid {
             let v = v.max(1);
             1u32 << (31 - v.leading_zeros())
         };
-        let hiz_w = prev_pow2(src_w).min(2048);
-        let hiz_h = prev_pow2(src_h).min(1024);
+        // Half-res power-of-two Hi-Z (1024x512 for 2K -> 4x fewer mip0 texels + 3-dispatch SPD!)
+        let hiz_w = prev_pow2((src_w / 2).max(1)).clamp(1, 1024);
+        let hiz_h = prev_pow2((src_h / 2).max(1)).clamp(1, 512);
         let max_dim = hiz_w.max(hiz_h);
         let mip_count = 32 - max_dim.leading_zeros();
 
@@ -129,6 +131,22 @@ impl HizPyramid {
             mip_views.push(mv);
         }
 
+        let dummy_mips = std::array::from_fn(|_| {
+            let d = Image::new(
+                memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::R32_SFLOAT,
+                    extent: [1, 1, 1],
+                    usage: ImageUsage::STORAGE,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .expect("Failed to allocate dummy Hi-Z storage mip");
+            ImageView::new_default(d).unwrap()
+        });
+
         Self {
             src_extent: [src_w, src_h],
             hiz_w,
@@ -136,6 +154,7 @@ impl HizPyramid {
             mip_count,
             full_view,
             mip_views,
+            dummy_mips,
             initialized: false,
         }
     }
@@ -338,7 +357,7 @@ impl ChunkRenderer {
             )
             .expect("Failed to allocate MDI cmds buffer")
         };
-        let pass1_cmds = alloc_cmds(65_536);
+        let pass1_cmds = alloc_cmds(65_536 * 8);
         let pass2_cmds = alloc_cmds(65_536);
         let occluded_list = Buffer::new_slice::<u32>(
             memory_allocator.clone(),
@@ -365,7 +384,7 @@ impl ChunkRenderer {
                 memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
                 ..Default::default()
             },
-            16,
+            32,
         )
         .expect("Failed to allocate cull_counters");
         let cull_counters_rb = Buffer::from_iter(
@@ -379,7 +398,7 @@ impl ChunkRenderer {
                     | MemoryTypeFilter::HOST_RANDOM_ACCESS,
                 ..Default::default()
             },
-            [0u32; 16],
+            [0u32; 32],
         )
         .expect("Failed to allocate cull_counters_rb");
         let cull_params = Buffer::from_data(
@@ -560,7 +579,10 @@ impl ChunkRenderer {
                     ..Default::default()
                 }),
                 depth_stencil_state: Some(DepthStencilState {
-                    depth: Some(DepthState::simple()),
+                    depth: Some(DepthState {
+                        write_enable: true,
+                        compare_op: CompareOp::GreaterOrEqual,
+                    }),
                     ..Default::default()
                 }),
                 multisample_state: Some(MultisampleState::default()),
@@ -621,7 +643,7 @@ impl ChunkRenderer {
                 depth_stencil_state: Some(DepthStencilState {
                     depth: Some(DepthState {
                         write_enable: false,
-                        compare_op: CompareOp::LessOrEqual,
+                        compare_op: CompareOp::GreaterOrEqual,
                     }),
                     ..Default::default()
                 }),
@@ -755,70 +777,48 @@ impl ChunkRenderer {
     ) {
         let src_w = hiz.src_extent[0];
         let src_h = hiz.src_extent[1];
-        let mut dst_w = hiz.hiz_w;
-        let mut dst_h = hiz.hiz_h;
 
         builder
             .bind_pipeline_compute(self.hiz_pipeline.clone())
             .unwrap();
 
-        // Mip 0: arbitrary depth_image -> power-of-two hiz_mip[0]
-        let ds0 = DescriptorSet::new(
-            self.descriptor_set_allocator.clone(),
-            self.hiz_pipeline.layout().set_layouts()[0].clone(),
-            [
-                WriteDescriptorSet::image_view_sampler(
-                    0,
-                    depth_image.clone(),
-                    self.depth_sampler.clone(),
-                ),
-                WriteDescriptorSet::image_view(1, hiz.mip_views[0].clone()),
-            ],
-            [],
-        )
-        .unwrap();
-        builder
-            .bind_descriptor_sets(
-                PipelineBindPoint::Compute,
-                self.hiz_pipeline.layout().clone(),
-                0,
-                ds0,
-            )
-            .unwrap()
-            .push_constants(
-                self.hiz_pipeline.layout().clone(),
-                0,
-                hiz_reduce::HizPC {
-                    src_w,
-                    src_h,
-                    dst_w,
-                    dst_h,
-                    stage: 0,
-                },
-            )
-            .unwrap();
-        unsafe {
-            builder
-                .dispatch([(dst_w + 15) / 16, (dst_h + 15) / 16, 1])
-                .unwrap();
-        }
+        // Single-Pass Shared-Memory SPD: builds 5 mips per dispatch (3 dispatches total for 1024x512!)
+        let mut base_mip: usize = 0;
+        let total_mips = hiz.mip_count as usize;
+        while base_mip < total_mips {
+            let out_mips = (total_mips - base_mip).min(5);
+            let is_first = base_mip == 0;
+            let (cur_src_w, cur_src_h, src_view, src_sampler) = if is_first {
+                (src_w, src_h, depth_image.clone(), self.depth_sampler.clone())
+            } else {
+                let pm = base_mip - 1;
+                (
+                    (hiz.hiz_w >> pm).max(1),
+                    (hiz.hiz_h >> pm).max(1),
+                    hiz.mip_views[pm].clone(),
+                    self.hiz_sampler.clone(),
+                )
+            };
+            let dst_w = (hiz.hiz_w >> base_mip).max(1);
+            let dst_h = (hiz.hiz_h >> base_mip).max(1);
 
-        // Mips 1..mip_count: exact 2x2 max reduction
-        for m in 1..(hiz.mip_count as usize) {
-            let prev_w = dst_w;
-            let prev_h = dst_h;
-            dst_w = (dst_w >> 1).max(1);
-            dst_h = (dst_h >> 1).max(1);
-            let dsm = DescriptorSet::new(
+            let mv = |k: usize| -> Arc<ImageView> {
+                if k < out_mips {
+                    hiz.mip_views[base_mip + k].clone()
+                } else {
+                    hiz.dummy_mips[k - 1].clone()
+                }
+            };
+            let ds = DescriptorSet::new(
                 self.descriptor_set_allocator.clone(),
                 self.hiz_pipeline.layout().set_layouts()[0].clone(),
                 [
-                    WriteDescriptorSet::image_view_sampler(
-                        0,
-                        hiz.mip_views[m - 1].clone(),
-                        self.hiz_sampler.clone(),
-                    ),
-                    WriteDescriptorSet::image_view(1, hiz.mip_views[m].clone()),
+                    WriteDescriptorSet::image_view_sampler(0, src_view, src_sampler),
+                    WriteDescriptorSet::image_view(1, mv(0)),
+                    WriteDescriptorSet::image_view(2, mv(1)),
+                    WriteDescriptorSet::image_view(3, mv(2)),
+                    WriteDescriptorSet::image_view(4, mv(3)),
+                    WriteDescriptorSet::image_view(5, mv(4)),
                 ],
                 [],
             )
@@ -828,18 +828,19 @@ impl ChunkRenderer {
                     PipelineBindPoint::Compute,
                     self.hiz_pipeline.layout().clone(),
                     0,
-                    dsm,
+                    ds,
                 )
                 .unwrap()
                 .push_constants(
                     self.hiz_pipeline.layout().clone(),
                     0,
                     hiz_reduce::HizPC {
-                        src_w: prev_w,
-                        src_h: prev_h,
+                        src_w: cur_src_w,
+                        src_h: cur_src_h,
                         dst_w,
                         dst_h,
-                        stage: 1,
+                        stage: if is_first { 0 } else { 1 },
+                        out_mips: out_mips as u32,
                     },
                 )
                 .unwrap();
@@ -848,6 +849,7 @@ impl ChunkRenderer {
                     .dispatch([(dst_w + 15) / 16, (dst_h + 15) / 16, 1])
                     .unwrap();
             }
+            base_mip += out_mips;
         }
     }
 
@@ -892,7 +894,8 @@ impl ChunkRenderer {
         }
 
         // Auto-grow indirect command & occluded index buffers if draw_meta_count grew
-        if (mdi.draw_meta_count as u64) > self.pass1_cmds.len() {
+        // `pass1_cmds` holds 8 logarithmic Front-to-Back buckets of size `bucket_cap` each!
+        if (mdi.draw_meta_count as u64) > self.pass2_cmds.len() {
             let new_cap = (mdi.draw_meta_count as u64).next_power_of_two().max(65_536);
             let alloc_cmds = |cap: u64| {
                 Buffer::new_slice::<DrawIndexedIndirectCommand>(
@@ -909,7 +912,7 @@ impl ChunkRenderer {
                 )
                 .expect("Failed to grow MDI cmds")
             };
-            self.pass1_cmds = alloc_cmds(new_cap);
+            self.pass1_cmds = alloc_cmds(new_cap * 8);
             self.pass2_cmds = alloc_cmds(new_cap);
             self.occluded_list = Buffer::new_slice::<u32>(
                 self.memory_allocator.clone(),
@@ -925,7 +928,7 @@ impl ChunkRenderer {
             )
             .expect("Failed to grow occluded_list");
         }
-        let max_cmds = self.pass1_cmds.len() as u32;
+        let max_cmds = self.pass2_cmds.len() as u32;
 
         let hiz = self.hiz_pyramid.as_ref().unwrap();
         let has_prev_hiz = self.has_prev_frame && hiz.initialized;
@@ -933,11 +936,14 @@ impl ChunkRenderer {
         let view_full = Mat4::from_cols_array_2d(&mvp_data.view);
         let proj = Mat4::from_cols_array_2d(&mvp_data.projection);
         let cur_vp = proj * view_full;
+        // Reversed-Z Infinite Far: proj[3][2] == near directly!
+        let near_est = proj.w_axis.z.abs().max(0.01);
+        let bucket_base_d = (near_est * 32.0).max(64.0);
         let cam_rel = [
             mvp_data.camera_pos[0] + mvp_data.camera_pos_lo[0],
             mvp_data.camera_pos[1] + mvp_data.camera_pos_lo[1],
             mvp_data.camera_pos[2] + mvp_data.camera_pos_lo[2],
-            0.0,
+            bucket_base_d,
         ];
         // Reprojection offset from current Floating Origin into previous Floating Origin:
         // p_prev_rel = p_cur_rel + (cur_origin_d - prev_origin_d)
@@ -953,12 +959,12 @@ impl ChunkRenderer {
                 },
                 cam_or_origin: cam_rel,
                 dir_or_delta: [origin_delta.x, origin_delta.y, origin_delta.z, 0.0],
-                meta: [0, mdi.draw_meta_count, max_cmds, 0],
+                meta: [0, mdi.draw_meta_count, max_cmds, 1],
                 hiz_info: [
                     hiz.hiz_w as f32,
                     hiz.hiz_h as f32,
                     (hiz.mip_count.saturating_sub(1)) as f32,
-                    1.0e-5,
+                    1.0e-4,
                 ],
             };
         }
@@ -1093,11 +1099,11 @@ impl ChunkRenderer {
         )
         .unwrap();
 
-        // First-time init of Hi-Z image layout (1.0 = far plane) so Vulkan layout is always valid
+        // First-time init of Hi-Z image layout (0.0 = Reversed-Z infinite far plane)
         if !hiz.initialized {
             builder
                 .clear_color_image(ClearColorImageInfo {
-                    clear_value: [1.0f32, 0.0, 0.0, 0.0].into(),
+                    clear_value: [0.0f32, 0.0, 0.0, 0.0].into(),
                     ..ClearColorImageInfo::image(hiz.full_view.image().clone())
                 })
                 .unwrap();
@@ -1160,7 +1166,7 @@ impl ChunkRenderer {
         builder
             .begin_render_pass(
                 RenderPassBeginInfo {
-                    clear_values: vec![Some([sky_r, sky_g, sky_b, 1.0].into()), Some(1.0.into())],
+                    clear_values: vec![Some([sky_r, sky_g, sky_b, 1.0].into()), Some(0.0.into())],
                     ..RenderPassBeginInfo::framebuffer(fb_pass1)
                 },
                 SubpassBeginInfo {
@@ -1186,14 +1192,19 @@ impl ChunkRenderer {
                 gfx_ds.clone(),
             )
             .unwrap();
-        unsafe {
-            builder
-                .draw_indexed_indirect_count(
-                    self.pass1_cmds.clone(),
-                    self.cull_counters.clone().index(0),
-                    max_cmds,
-                )
-                .unwrap();
+        // Draw 8 Front-to-Back distance buckets in strict nearest-first order -> maximal Early-Z rejection!
+        let bcap = max_cmds as u64;
+        for bi in 0..8u64 {
+            let base = bi * bcap;
+            unsafe {
+                builder
+                    .draw_indexed_indirect_count(
+                        self.pass1_cmds.clone().slice(base..base + bcap),
+                        self.cull_counters.clone().index(16 + bi),
+                        max_cmds,
+                    )
+                    .unwrap();
+            }
         }
         builder.end_render_pass(Default::default()).unwrap();
 
@@ -1326,7 +1337,7 @@ impl ChunkRenderer {
                 let imp_depth = if clip.w > 0.001 {
                     (clip.z / clip.w).clamp(0.0, 1.0)
                 } else {
-                    1.0
+                    0.0
                 };
                 let flash_peak = (dt / 0.25).clamp(0.0, 1.0) * (-dt * 0.95).exp() * heat;
                 if clip.w > 0.001 && flash_peak > 0.005 {
@@ -1456,7 +1467,7 @@ impl ChunkRenderer {
                                 sun_flare_intensity,
                             ],
                             tint_starburst: sun_tint,
-                            occl_params: [1.0, 0.015, 0.00005, 1.0],
+                            occl_params: [0.0, 0.015, 0.0, 1.0],
                         },
                     )
                     .unwrap();
@@ -1472,7 +1483,7 @@ impl ChunkRenderer {
                         lens_flare_fs::PushConstants {
                             source_params: [imp_ndc[0], imp_ndc[1], aspect, imp_strength],
                             tint_starburst: [1.00, 0.78, 0.48, 0.42],
-                            occl_params: [imp_depth, 0.025, 0.015, 0.0],
+                            occl_params: [imp_depth, 0.025, imp_depth * 0.04 + 1e-6, 0.0],
                         },
                     )
                     .unwrap();
@@ -1587,7 +1598,7 @@ impl ChunkRenderer {
         builder
             .begin_render_pass(
                 RenderPassBeginInfo {
-                    clear_values: vec![Some([sky_r, sky_g, sky_b, 1.0].into()), Some(1.0.into())],
+                    clear_values: vec![Some([sky_r, sky_g, sky_b, 1.0].into()), Some(0.0.into())],
                     ..RenderPassBeginInfo::framebuffer(framebuffer)
                 },
                 SubpassBeginInfo {
@@ -1780,7 +1791,7 @@ impl ChunkRenderer {
                     let imp_depth = if clip.w > 0.001 {
                         (clip.z / clip.w).clamp(0.0, 1.0)
                     } else {
-                        1.0
+                        0.0
                     };
                     // Slower, monumental planetary flash buildup & decay matching 20s timescale
                     let flash_peak = (dt / 0.25).clamp(0.0, 1.0) * (-dt * 0.95).exp() * heat;
@@ -1930,7 +1941,7 @@ impl ChunkRenderer {
                                     sun_flare_intensity,
                                 ],
                                 tint_starburst: sun_tint,
-                                occl_params: [1.0, 0.015, 0.00005, 1.0],
+                                occl_params: [0.0, 0.015, 0.0, 1.0],
                             },
                         )
                         .unwrap();
@@ -1947,7 +1958,7 @@ impl ChunkRenderer {
                             lens_flare_fs::PushConstants {
                                 source_params: [imp_ndc[0], imp_ndc[1], aspect, imp_strength],
                                 tint_starburst: [1.00, 0.78, 0.48, 0.42],
-                                occl_params: [imp_depth, 0.025, 0.015, 0.0],
+                                occl_params: [imp_depth, 0.025, imp_depth * 0.04 + 1e-6, 0.0],
                             },
                         )
                         .unwrap();

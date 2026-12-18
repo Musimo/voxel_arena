@@ -137,6 +137,19 @@ void store_y_row(uint m, uint z, uint lane, inout uint my_u_mask) {
     }
 }
 
+uint pack_face_aabb(uint face, uint mn_x, uint mn_y, uint mn_z, uint mx_x, uint mx_y, uint mx_z) {
+    uint qmin_x = min(mn_x >> 1u, 15u);
+    uint qmin_y = min(mn_y >> 1u, 15u);
+    uint qmin_z = min(mn_z >> 1u, 15u);
+    uint qmax_x = clamp((mx_x + 1u) >> 1u, 1u, 16u) - 1u;
+    uint qmax_y = clamp((mx_y + 1u) >> 1u, 1u, 16u) - 1u;
+    uint qmax_z = clamp((mx_z + 1u) >> 1u, 1u, 16u) - 1u;
+    return (face & 7u)
+        | (qmin_x << 3u)  | (qmin_y << 7u)  | (qmin_z << 11u)
+        | (qmax_x << 15u) | (qmax_y << 19u) | (qmax_z << 23u)
+        | (1u << 27u);
+}
+
 void commit_shared_quads(uint lane, uint cnt, uint pos_slot, uint face) {
     if (cnt == 0u) return;
     uint bucket_base = face * pc.max_total_quads;
@@ -148,13 +161,34 @@ void commit_shared_quads(uint lane, uint cnt, uint pos_slot, uint face) {
     uint write_cnt = (gbase < pc.max_total_quads) ? min(cnt, pc.max_total_quads - gbase) : 0u;
     subgroupMemoryBarrierShared();
     subgroupBarrier();
+    uint mn_x = 32u, mn_y = 32u, mn_z = 32u;
+    uint mx_x = 0u,  mx_y = 0u,  mx_z = 0u;
     for (uint i = lane; i < write_cnt; i += 32u) {
-        output_quads[bucket_base + gbase + i] = uvec2(s_quads[i], pos_slot);
+        uint q = s_quads[i];
+        output_quads[bucket_base + gbase + i] = uvec2(q, pos_slot);
+        uint qx = q & 31u;
+        uint qy = (q >> 5u) & 31u;
+        uint qz = (q >> 10u) & 31u;
+        uint qw = ((q >> 15u) & 31u) + 1u;
+        uint qh = ((q >> 20u) & 31u) + 1u;
+        uint x0 = qx + ((face == 0u) ? 1u : 0u);
+        uint y0 = qy + ((face == 2u) ? 1u : 0u);
+        uint z0 = qz + ((face == 4u) ? 1u : 0u);
+        uint x1 = (face <= 1u) ? x0 : (qx + qw);
+        uint y1 = (face == 2u || face == 3u) ? y0 : (qy + qh);
+        uint z1 = (face >= 4u) ? z0 : (qz + ((face <= 1u) ? qw : qh));
+        mn_x = min(mn_x, x0); mx_x = max(mx_x, x1);
+        mn_y = min(mn_y, y0); mx_y = max(mx_y, y1);
+        mn_z = min(mn_z, z0); mx_z = max(mx_z, z1);
     }
+    mn_x = subgroupMin(mn_x); mx_x = subgroupMax(mx_x);
+    mn_y = subgroupMin(mn_y); mx_y = subgroupMax(mx_y);
+    mn_z = subgroupMin(mn_z); mx_z = subgroupMax(mx_z);
     if (lane == 0u && write_cnt > 0u) {
         uint di = atomicAdd(counters[3], 1u);
         if (di < pc.max_draw_meta) {
-            draw_meta[di] = uvec4(bucket_base + gbase, write_cnt, pos_slot, face);
+            uint packed_w = pack_face_aabb(face, mn_x, mn_y, mn_z, mx_x, mx_y, mx_z);
+            draw_meta[di] = uvec4(bucket_base + gbase, write_cnt, pos_slot, packed_w);
         }
     }
 }
@@ -534,7 +568,14 @@ void main() {
                         output_quads[first_i] = uvec2(packed, pos_slot);
                         uint di = atomicAdd(counters[3], 1u);
                         if (di < pc.max_draw_meta) {
-                            draw_meta[di] = uvec4(first_i, 1u, pos_slot, face);
+                            uint smn_x = (face == 0u) ? 32u : 0u;
+                            uint smx_x = (face == 1u) ? 0u : 32u;
+                            uint smn_y = (face == 2u) ? 32u : 0u;
+                            uint smx_y = (face == 3u) ? 0u : 32u;
+                            uint smn_z = (face == 4u) ? 32u : 0u;
+                            uint smx_z = (face == 5u) ? 0u : 32u;
+                            uint packed_w = pack_face_aabb(face, smn_x, smn_y, smn_z, smx_x, smx_y, smx_z);
+                            draw_meta[di] = uvec4(first_i, 1u, pos_slot, packed_w);
                         }
                     }
                 }

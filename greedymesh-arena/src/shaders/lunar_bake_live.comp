@@ -14,9 +14,9 @@ layout(push_constant) uniform BakeLivePC {
     uint res;
 } bpc;
 
-layout(r16f, set = 0, binding = 0) readonly uniform image2DArray in_base_disp;
+layout(r32f, set = 0, binding = 0) readonly uniform image2DArray in_base_disp;
 layout(rg16f, set = 0, binding = 1) readonly uniform image2DArray in_base_voro;
-layout(r16f, set = 0, binding = 2) writeonly uniform image2DArray out_live_rad;
+layout(r32f, set = 0, binding = 2) writeonly uniform image2DArray out_live_rad;
 
 layout(std140, set = 0, binding = 3) uniform LunarParams {
     mat4 model_to_voxel;

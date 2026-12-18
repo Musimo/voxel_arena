@@ -1,9 +1,9 @@
 #version 450
 
-// Conservative Max-Depth Hi-Z Pyramid Builder (standard 0..1 depth: 0=near, 1=far).
-//   stage == 0: Downsamples arbitrary-size D32_SFLOAT depth_buffer -> power-of-two hiz_mip[0]
-//               by taking the exact conservative max over all source pixels covered by each dst texel.
-//   stage == 1: Downsamples hiz_mip[k-1] -> hiz_mip[k] via exact 2x2 max reduction.
+// Single-Pass Shared-Memory Conservative Min-Depth Hi-Z Downsampler (5 mips per dispatch!).
+// Reversed-Z Infinite Far: 1.0 = near plane, 0.0 = infinite far plane -> `min` is the conservative farthest depth!
+//   stage == 0: Conservative box-min from arbitrary-size D32_SFLOAT depth_buffer -> dst_mip0..4
+//   stage == 1: Exact 2x2 conservative min from previous Hi-Z mip -> dst_mip0..4
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -13,39 +13,119 @@ layout(push_constant) uniform HizPC {
     uint dst_w;
     uint dst_h;
     uint stage;
+    uint out_mips; // 1..5 output mips written in this dispatch
 } pc;
 
 layout(set = 0, binding = 0) uniform sampler2D src_depth;
-layout(set = 0, binding = 1, r32f) uniform writeonly image2D dst_hiz;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D dst_mip0;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst_mip1;
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D dst_mip2;
+layout(set = 0, binding = 4, r32f) uniform writeonly image2D dst_mip3;
+layout(set = 0, binding = 5, r32f) uniform writeonly image2D dst_mip4;
+
+shared float s_a[16][16];
+shared float s_b[8][8];
 
 void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uvec2 wg = gl_WorkGroupID.xy;
     uvec2 p = gl_GlobalInvocationID.xy;
-    if (p.x >= pc.dst_w || p.y >= pc.dst_h) {
-        return;
-    }
 
-    float max_d = 0.0;
-    if (pc.stage == 0u) {
-        int x0 = int((p.x * pc.src_w) / pc.dst_w);
-        int x1 = int(((p.x + 1u) * pc.src_w + pc.dst_w - 1u) / pc.dst_w) - 1;
-        int y0 = int((p.y * pc.src_h) / pc.dst_h);
-        int y1 = int(((p.y + 1u) * pc.src_h + pc.dst_h - 1u) / pc.dst_h) - 1;
-        x1 = clamp(x1, x0, int(pc.src_w) - 1);
-        y1 = clamp(y1, y0, int(pc.src_h) - 1);
-        for (int y = y0; y <= y1; ++y) {
-            for (int x = x0; x <= x1; ++x) {
-                max_d = max(max_d, texelFetch(src_depth, ivec2(x, y), 0).r);
+    float v0 = 0.0;
+    if (p.x < pc.dst_w && p.y < pc.dst_h) {
+        if (pc.stage == 0u) {
+            v0 = 1.0;
+            int x0 = int((p.x * pc.src_w) / pc.dst_w);
+            int x1 = int(((p.x + 1u) * pc.src_w + pc.dst_w - 1u) / pc.dst_w) - 1;
+            int y0 = int((p.y * pc.src_h) / pc.dst_h);
+            int y1 = int(((p.y + 1u) * pc.src_h + pc.dst_h - 1u) / pc.dst_h) - 1;
+            x1 = clamp(x1, x0, int(pc.src_w) - 1);
+            y1 = clamp(y1, y0, int(pc.src_h) - 1);
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    v0 = min(v0, texelFetch(src_depth, ivec2(x, y), 0).r);
+                }
             }
+        } else {
+            ivec2 base = ivec2(p * 2u);
+            ivec2 max_c = ivec2(int(pc.src_w) - 1, int(pc.src_h) - 1);
+            float d00 = texelFetch(src_depth, min(base + ivec2(0, 0), max_c), 0).r;
+            float d10 = texelFetch(src_depth, min(base + ivec2(1, 0), max_c), 0).r;
+            float d01 = texelFetch(src_depth, min(base + ivec2(0, 1), max_c), 0).r;
+            float d11 = texelFetch(src_depth, min(base + ivec2(1, 1), max_c), 0).r;
+            v0 = min(min(d00, d10), min(d01, d11));
         }
-    } else {
-        ivec2 base = ivec2(p * 2u);
-        ivec2 max_c = ivec2(int(pc.src_w) - 1, int(pc.src_h) - 1);
-        float d00 = texelFetch(src_depth, min(base + ivec2(0, 0), max_c), 0).r;
-        float d10 = texelFetch(src_depth, min(base + ivec2(1, 0), max_c), 0).r;
-        float d01 = texelFetch(src_depth, min(base + ivec2(0, 1), max_c), 0).r;
-        float d11 = texelFetch(src_depth, min(base + ivec2(1, 1), max_c), 0).r;
-        max_d = max(max(d00, d10), max(d01, d11));
+        imageStore(dst_mip0, ivec2(p), vec4(v0, 0.0, 0.0, 0.0));
     }
+    s_a[ly][lx] = v0;
+    if (pc.out_mips <= 1u) return;
+    barrier();
 
-    imageStore(dst_hiz, ivec2(p), vec4(max_d, 0.0, 0.0, 0.0));
+    // Mip +1 (8x8 threads/wg)
+    uint w1 = max(pc.dst_w >> 1u, 1u);
+    uint h1 = max(pc.dst_h >> 1u, 1u);
+    if (lx < 8u && ly < 8u) {
+        uvec2 q1 = wg * 8u + uvec2(lx, ly);
+        uint bx = lx * 2u;
+        uint by = ly * 2u;
+        uint bx1 = (wg.x * 16u + bx + 1u < pc.dst_w) ? (bx + 1u) : bx;
+        uint by1 = (wg.y * 16u + by + 1u < pc.dst_h) ? (by + 1u) : by;
+        float v1 = min(min(s_a[by][bx], s_a[by][bx1]), min(s_a[by1][bx], s_a[by1][bx1]));
+        if (q1.x < w1 && q1.y < h1) {
+            imageStore(dst_mip1, ivec2(q1), vec4(v1, 0.0, 0.0, 0.0));
+        }
+        s_b[ly][lx] = v1;
+    }
+    if (pc.out_mips <= 2u) return;
+    barrier();
+
+    // Mip +2 (4x4 threads/wg)
+    uint w2 = max(w1 >> 1u, 1u);
+    uint h2 = max(h1 >> 1u, 1u);
+    if (lx < 4u && ly < 4u) {
+        uvec2 q2 = wg * 4u + uvec2(lx, ly);
+        uint bx = lx * 2u;
+        uint by = ly * 2u;
+        uint bx1 = (wg.x * 8u + bx + 1u < w1) ? (bx + 1u) : bx;
+        uint by1 = (wg.y * 8u + by + 1u < h1) ? (by + 1u) : by;
+        float v2 = min(min(s_b[by][bx], s_b[by][bx1]), min(s_b[by1][bx], s_b[by1][bx1]));
+        if (q2.x < w2 && q2.y < h2) {
+            imageStore(dst_mip2, ivec2(q2), vec4(v2, 0.0, 0.0, 0.0));
+        }
+        s_a[ly][lx] = v2;
+    }
+    if (pc.out_mips <= 3u) return;
+    barrier();
+
+    // Mip +3 (2x2 threads/wg)
+    uint w3 = max(w2 >> 1u, 1u);
+    uint h3 = max(h2 >> 1u, 1u);
+    if (lx < 2u && ly < 2u) {
+        uvec2 q3 = wg * 2u + uvec2(lx, ly);
+        uint bx = lx * 2u;
+        uint by = ly * 2u;
+        uint bx1 = (wg.x * 4u + bx + 1u < w2) ? (bx + 1u) : bx;
+        uint by1 = (wg.y * 4u + by + 1u < h2) ? (by + 1u) : by;
+        float v3 = min(min(s_a[by][bx], s_a[by][bx1]), min(s_a[by1][bx], s_a[by1][bx1]));
+        if (q3.x < w3 && q3.y < h3) {
+            imageStore(dst_mip3, ivec2(q3), vec4(v3, 0.0, 0.0, 0.0));
+        }
+        s_b[ly][lx] = v3;
+    }
+    if (pc.out_mips <= 4u) return;
+    barrier();
+
+    // Mip +4 (1x1 thread/wg)
+    uint w4 = max(w3 >> 1u, 1u);
+    uint h4 = max(h3 >> 1u, 1u);
+    if (lx == 0u && ly == 0u) {
+        uvec2 q4 = wg;
+        uint bx1 = (wg.x * 2u + 1u < w3) ? 1u : 0u;
+        uint by1 = (wg.y * 2u + 1u < h3) ? 1u : 0u;
+        float v4 = min(min(s_b[0][0], s_b[0][bx1]), min(s_b[by1][0], s_b[by1][bx1]));
+        if (q4.x < w4 && q4.y < h4) {
+            imageStore(dst_mip4, ivec2(q4), vec4(v4, 0.0, 0.0, 0.0));
+        }
+    }
 }

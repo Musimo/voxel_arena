@@ -152,12 +152,18 @@ impl Camera {
         Mat4::look_to_rh(rel, self.forward(), Vec3::Y)
     }
 
-    /// Projection матрица для Vulkan (Y инвертирован)
-    pub fn projection_matrix(&self) -> Mat4 {
-        let mut proj = Mat4::perspective_rh(self.fov, self.aspect_ratio, self.near, self.far);
-        // Vulkan Y-axis направлен вниз, нужно инвертировать
+    /// Reversed-Z Infinite Far projection matrix for Vulkan (`near -> 1.0`, `∞ -> 0.0`, Y flipped).
+    /// With `D32_SFLOAT`, floating-point exponent cancels `1/z` giving uniform precision from `0.15m` to `∞`!
+    pub fn perspective_infinite_reverse_vulkan(fov_y: f32, aspect_ratio: f32, near: f32) -> Mat4 {
+        let mut proj = Mat4::perspective_infinite_reverse_rh(fov_y, aspect_ratio, near.max(1e-4));
+        // Vulkan Y-axis points downward
         proj.y_axis.y *= -1.0;
         proj
+    }
+
+    /// Projection матрица для Vulkan (Reversed-Z Infinite Far, Y инвертирован)
+    pub fn projection_matrix(&self) -> Mat4 {
+        Self::perspective_infinite_reverse_vulkan(self.fov, self.aspect_ratio, self.near)
     }
 
     pub fn model_matrix(&self) -> Mat4 {
@@ -211,5 +217,31 @@ mod tests {
             (rel - expected).abs() < 1e-4,
             "35Mv giant-scale RTE error too large: rel={rel}, expected={expected}"
         );
+    }
+
+    #[test]
+    fn reversed_z_infinite_far_preserves_precision_from_near_to_hypergiant() {
+        let near = 0.15_f32;
+        let proj = Camera::perspective_infinite_reverse_vulkan(42f32.to_radians(), 16.0 / 9.0, near);
+        let ndc_z = |dist: f32| -> f32 {
+            let c = proj * glam::Vec4::new(0.0, 0.0, -dist, 1.0);
+            c.z / c.w
+        };
+        // Exact endpoints: near -> 1.0, far -> 0.0 without ever clipping
+        assert!((ndc_z(near) - 1.0).abs() < 1e-6);
+        assert!((ndc_z(1.0e3) - near / 1.0e3).abs() < 1e-6);
+        assert!(ndc_z(1.0e12) > 0.0, "1 trillion meters must stay strictly > 0.0 in f32 Reversed-Z!");
+
+        // Two features 100 km apart at 100M km must remain strictly ordered with >1000 ULPs of separation!
+        let z_a = ndc_z(1.0e11);
+        let z_b = ndc_z(1.0e11 + 1.0e8);
+        assert!(z_a > z_b, "Reversed-Z ordering violated at 100M km: {z_a} vs {z_b}");
+        assert!(z_a.to_bits() - z_b.to_bits() > 1000, "Expected high ULP separation at 100M km!");
+
+        // Unprojecting (0, 0, 1.0, 1.0) through inv(proj) must yield exact forward ray (0, 0, -1)!
+        let inv_p = proj.inverse();
+        let h = inv_p * glam::Vec4::new(0.0, 0.0, 1.0, 1.0);
+        let ray = (h.truncate() / h.w).normalize();
+        assert!((ray - Vec3::NEG_Z).length() < 1e-5, "Sky/glow unproject ray mismatch: {ray:?}");
     }
 }

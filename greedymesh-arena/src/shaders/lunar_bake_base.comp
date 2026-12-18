@@ -35,11 +35,11 @@ layout(std430, set = 0, binding = 0) readonly buffer LunarCraters {
 };
 
 // Output: .r = base_disp (signed relief fraction), .g = base_r * (1.0 + disp)
-layout(r16f, set = 0, binding = 1) writeonly uniform image2DArray out_base_disp;
+layout(r32f, set = 0, binding = 1) writeonly uniform image2DArray out_base_disp;
 // Output: .r = float(plate_id), .g = edge_gap (for O(1) live fractures & detached plates!)
 layout(rg16f, set = 0, binding = 2) writeonly uniform image2DArray out_base_voro;
 // Also initialize live radius cube with undeformed `base_r * (1.0 + disp)`!
-layout(r16f, set = 0, binding = 3) writeonly uniform image2DArray out_live_rad;
+layout(r32f, set = 0, binding = 3) writeonly uniform image2DArray out_live_rad;
 
 vec3 rot_y(vec3 v, float a) {
     float c = cos(a);

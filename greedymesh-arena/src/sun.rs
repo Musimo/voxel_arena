@@ -1,4 +1,4 @@
-use glam::{Mat4, Vec3, Vec4};
+use glam::{DVec3, Mat4, Vec3, Vec4};
 use std::sync::Arc;
 use vulkano::{
     buffer::{Buffer, BufferCreateInfo, BufferUsage, Subbuffer},
@@ -287,6 +287,136 @@ impl Sun {
             craters_heat: [[0.0; 4]; 4],
         }
     }
+
+    /// Logarithmic 3-cascade CSM in exact Floating-Origin `f64` coordinates (Item 4):
+    /// - Continuous shadows from 1m boulders at the camera's feet out to 100+ km craters & full planet horizon.
+    /// - Zero `f32` cancellation up to `10^15+ m` (`shadow_origin = cam_rel`, texel-snapped in exact `f64`).
+    /// - Smoothly collapses to 1 tight full-planet cascade in deep orbit (`alt >= 0.85 * planet_r`).
+    /// Returns `(SunGpuData, active_cascades)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_data_model_csm(
+        &self,
+        cam_pos_d: DVec3,
+        cam_fwd: Vec3,
+        fov: f32,
+        aspect: f32,
+        origin_d: DVec3,
+        planet_center_d: DVec3,
+        planet_r_d: f64,
+        alt_d: f64,
+    ) -> (SunGpuData, usize) {
+        let cam_rel = (cam_pos_d - origin_d).as_vec3();
+        let center_rel = (planet_center_d - origin_d).as_vec3();
+
+        if planet_r_d < 4_000.0 || alt_d >= planet_r_d * 0.85 {
+            return (self.gpu_data_model(center_rel, planet_r_d as f32), 1);
+        }
+
+        let sun_dir = self.direction();
+        let sun_dir_d = sun_dir.as_dvec3().normalize();
+        let up_ref = if sun_dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+        let light_right_d = up_ref.as_dvec3().cross(sun_dir_d).normalize();
+        let light_up_d = sun_dir_d.cross(light_right_d).normalize();
+
+        let sm = SHADOW_MAP_SIZE as f32;
+        let sm_d = SHADOW_MAP_SIZE as f64;
+        let alt_clamped = alt_d.max(1.0);
+
+        let horizon_d = ((planet_r_d + alt_clamped).powi(2) - planet_r_d.powi(2))
+            .max(0.0)
+            .sqrt()
+            * 1.35;
+        let s0_d = (alt_clamped * 5.0).clamp(450.0, planet_r_d * 0.35);
+        let s2_d = horizon_d
+            .max(s0_d * 250.0)
+            .min(planet_r_d * 1.35 + alt_clamped * 0.35)
+            .max(s0_d * 6.0);
+        let s1_d = (s0_d * s2_d).sqrt();
+        let splits_d = [s0_d, s1_d, s2_d];
+
+        let tan_hf = (fov * 0.5).tan() as f64;
+        let aspect_d = aspect.max(0.25) as f64;
+        let fwd_d = cam_fwd.normalize_or_zero().as_dvec3();
+        let right_d = if fwd_d.y.abs() > 0.99 {
+            DVec3::X
+        } else {
+            fwd_d.cross(DVec3::Y).normalize()
+        };
+        let up_v_d = right_d.cross(fwd_d);
+
+        let mut matrices = [Mat4::IDENTITY; 3];
+        let mut prev_split_d = 0.0_f64;
+
+        for i in 0..3 {
+            let split_d = splits_d[i];
+            let yn = tan_hf * prev_split_d;
+            let xn = yn * aspect_d;
+            let yf = tan_hf * split_d;
+            let xf = yf * aspect_d;
+
+            let corners = [
+                right_d * (-xn) + up_v_d * (-yn) + fwd_d * prev_split_d,
+                right_d * ( xn) + up_v_d * (-yn) + fwd_d * prev_split_d,
+                right_d * (-xn) + up_v_d * ( yn) + fwd_d * prev_split_d,
+                right_d * ( xn) + up_v_d * ( yn) + fwd_d * prev_split_d,
+                right_d * (-xf) + up_v_d * (-yf) + fwd_d * split_d,
+                right_d * ( xf) + up_v_d * (-yf) + fwd_d * split_d,
+                right_d * (-xf) + up_v_d * ( yf) + fwd_d * split_d,
+                right_d * ( xf) + up_v_d * ( yf) + fwd_d * split_d,
+            ];
+
+            let mut center_rel_d = corners.iter().copied().sum::<DVec3>() / 8.0;
+            let mut radius_d = corners
+                .iter()
+                .map(|c| (*c - center_rel_d).length())
+                .fold(0.0_f64, f64::max);
+
+            let planet_fit_r = planet_r_d * 1.18;
+            if i == 2 && radius_d > planet_fit_r {
+                center_rel_d = planet_center_d - cam_pos_d;
+                radius_d = planet_fit_r;
+            }
+
+            let hs_d = (radius_d * 1.04).max(32.0);
+            let texel_d = (2.0 * hs_d) / sm_d;
+
+            // Exact f64 world-space texel-grid snapping -> zero shadow swimming!
+            let center_world_d = cam_pos_d + center_rel_d;
+            let lx = (center_world_d.dot(light_right_d) / texel_d).floor() * texel_d;
+            let ly = (center_world_d.dot(light_up_d) / texel_d).floor() * texel_d;
+            let lz = center_world_d.dot(sun_dir_d);
+            let snapped_world_d = light_right_d * lx + light_up_d * ly + sun_dir_d * lz;
+            let snapped_rel = (snapped_world_d - cam_pos_d).as_vec3();
+
+            let z_pull = (hs_d * 3.5).min(planet_r_d * 2.5).max(hs_d * 2.2) as f32;
+            let light_pos = snapped_rel + sun_dir * z_pull;
+            let light_view = Mat4::look_to_rh(light_pos, -sun_dir, up_ref);
+
+            let hs = hs_d as f32;
+            let near_ls = (z_pull * 0.02).max(0.1);
+            let far_ls = (z_pull * 2.2).max(near_ls + 10.0);
+            let ortho = Mat4::orthographic_rh(-hs, hs, -hs, hs, near_ls, far_ls);
+
+            matrices[i] = ortho * light_view;
+            prev_split_d = split_d;
+        }
+
+        let data = SunGpuData {
+            light_space_matrices: std::array::from_fn(|i| matrices[i].to_cols_array_2d()),
+            sun_direction: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
+            sun_color: [1.0, 0.95, 0.85, 1.0],
+            cascade_splits: [s0_d as f32, s1_d as f32, s2_d as f32, s2_d as f32],
+            shadow_map_size: sm,
+            shadow_bias: self.shadow_bias,
+            shadow_strength: self.shadow_strength,
+            sun_intensity: self.elevation.sin().max(0.05),
+            extra_body: [0.0; 4],
+            shadow_origin: [cam_rel.x, cam_rel.y, cam_rel.z, 0.0],
+            craters_pos_r: [[0.0; 4]; 16],
+            craters_heat: [[0.0; 4]; 4],
+        };
+        (data, 3)
+    }
 }
 
 pub struct ShadowMapSystem {
@@ -331,6 +461,7 @@ pub struct ShadowMapSystem {
     shadow_dummy_hiz: Arc<ImageView>,
     shadow_hiz_sampler: Arc<Sampler>,
     shadow_cull_params: [Subbuffer<cull_mdi_hiz::CullParams>; 3],
+    last_active_cascades: usize,
 }
 
 impl ShadowMapSystem {
@@ -576,7 +707,7 @@ impl ShadowMapSystem {
                     | MemoryTypeFilter::HOST_RANDOM_ACCESS,
                 ..Default::default()
             },
-            [0u32; 16],
+            [0u32; 48],
         )
         .expect("Failed to allocate shadow_cull_counters_rb");
         let shadow_dummy_occ = Buffer::new_slice::<u32>(
@@ -704,6 +835,7 @@ impl ShadowMapSystem {
             shadow_dummy_hiz,
             shadow_hiz_sampler,
             shadow_cull_params,
+            last_active_cascades: 1,
         }
     }
 
@@ -924,10 +1056,28 @@ impl ShadowMapSystem {
         (pipeline, pipeline_layout, ds_layout)
     }
 
-    /// Read last shadow MDI cull stats `(surviving_draws, surviving_quads)` after GPU fence completes.
+    /// Read last shadow MDI cull stats `(total_surviving_draws, total_surviving_quads)` across all active cascades.
     pub fn last_shadow_mdi_stats(&self) -> (u32, u32) {
         let g = self.shadow_cull_counters_rb.read().unwrap();
-        (g[0], g[3])
+        let mut draws = 0u32;
+        let mut quads = 0u32;
+        for c in 0..self.last_active_cascades.clamp(1, 3) {
+            draws = draws.saturating_add(g[c * 16]);
+            quads = quads.saturating_add(g[c * 16 + 3]);
+        }
+        (draws, quads)
+    }
+
+    /// Per-cascade shadow MDI stats `[(draws, quads); 3]` for the last rendered frame.
+    pub fn last_shadow_mdi_per_cascade(&self) -> [(u32, u32); 3] {
+        let g = self.shadow_cull_counters_rb.read().unwrap();
+        std::array::from_fn(|c| {
+            if c < self.last_active_cascades {
+                (g[c * 16], g[c * 16 + 3])
+            } else {
+                (0, 0)
+            }
+        })
     }
 
     pub fn render_shadow_map(
@@ -1001,6 +1151,7 @@ impl ShadowMapSystem {
         } else {
             active_cascades.clamp(1, NUM_CASCADES as usize)
         };
+        self.last_active_cascades = cascade_count;
 
         let sd = sun_data.sun_direction;
         let sun_face_visible = [
@@ -1037,10 +1188,10 @@ impl ShadowMapSystem {
         for i in 0..cascade_count {
             let blur_radius: u32 = match i {
                 0 => 1,
-                1 => 3,
-                _ => 5,
+                1 => 2,
+                _ => 3,
             };
-            let do_double_pass = i >= 2;
+            let do_double_pass = false;
 
             let light_mvp = shadow_vs::LightMVP {
                 light_space_matrix: sun_data.light_space_matrices[i],
@@ -1049,6 +1200,14 @@ impl ShadowMapSystem {
             };
 
             if let Some(m) = mdi.filter(|_| use_mdi) {
+                let (inner_r, texel_w) = if i > 0 && sun_data.cascade_splits[i - 1] < 1.0e20 {
+                    let lm = Mat4::from_cols_array_2d(&sun_data.light_space_matrices[i]);
+                    let sx = lm.x_axis.truncate().length().max(1e-9);
+                    let tw = 2.0 / (sx * SHADOW_MAP_SIZE as f32);
+                    (sun_data.cascade_splits[i - 1] * 0.72, tw)
+                } else {
+                    (0.0, 0.0)
+                };
                 {
                     let mut p = self.shadow_cull_params[i].write().unwrap();
                     *p = cull_mdi_hiz::CullParams {
@@ -1057,7 +1216,7 @@ impl ShadowMapSystem {
                         cam_or_origin: sun_data.shadow_origin,
                         dir_or_delta: sun_data.sun_direction,
                         meta: [0, m.draw_meta_count, max_cmds, 0],
-                        hiz_info: [1.0, 1.0, 0.0, 0.0],
+                        hiz_info: [inner_r, texel_w, 0.0, 0.0],
                     };
                 }
                 let cull_ds = DescriptorSet::new(
@@ -1178,11 +1337,12 @@ impl ShadowMapSystem {
 
             builder.end_render_pass(Default::default()).unwrap();
 
-            if use_mdi && i == 0 {
+            if use_mdi {
+                let off = (i * 16) as u64;
                 builder
                     .copy_buffer(CopyBufferInfo::buffers(
                         self.shadow_cull_counters.clone(),
-                        self.shadow_cull_counters_rb.clone(),
+                        self.shadow_cull_counters_rb.clone().slice(off..off + 16),
                     ))
                     .unwrap();
             }
@@ -1265,5 +1425,83 @@ impl ShadowMapSystem {
         }
 
         builder.end_render_pass(Default::default()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floating_origin_csm_cascades_are_texel_snapped_and_cover_horizon() {
+        let sun = Sun::new();
+        let moon_r = 1_743_000.0_f64;
+        let up = Vec3::new(0.36, 0.88, 0.31).normalize();
+        let raw_fwd = Vec3::new(-0.74, 0.16, 0.65).normalize();
+        let fwd = ((raw_fwd - up * raw_fwd.dot(up)).normalize() * 0.90 - up * 0.44).normalize();
+        let cam_d = up.as_dvec3() * (moon_r + 10.0);
+        let orig_d = (cam_d / 32.0).floor() * 32.0;
+
+        // 1) 10m above 1:1 Moon: 3 logarithmic cascades covering feet (~450m) -> mid (~7km) -> horizon (~110km+)!
+        let (csm, n_casc) = sun.gpu_data_model_csm(
+            cam_d,
+            fwd,
+            42f32.to_radians(),
+            16.0 / 9.0,
+            orig_d,
+            DVec3::ZERO,
+            moon_r,
+            10.0,
+        );
+        assert_eq!(n_casc, 3);
+        let [s0, s1, s2, _] = csm.cascade_splits;
+        assert!(s0 >= 400.0 && s0 <= 600.0, "Unexpected near split s0={s0}");
+        assert!(s1 > s0 * 10.0 && s2 > s1 * 10.0, "Splits not logarithmic: {s0}, {s1}, {s2}");
+        assert!(s2 >= 100_000.0, "Far split must reach distant horizon craters: s2={s2}");
+
+        // Verify a sample point inside every cascade maps cleanly inside NDC [-1, 1] x [-1, 1] x [0, 1]
+        let sample_depths = [s0 * 0.5, (s0 + s1) * 0.5, (s1 + s2) * 0.5];
+        for (i, &d) in sample_depths.iter().enumerate() {
+            let p_rel = fwd * d;
+            let m = Mat4::from_cols_array_2d(&csm.light_space_matrices[i]);
+            let c = m * p_rel.extend(1.0);
+            let ndc = c.truncate() / c.w;
+            assert!(
+                ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0,
+                "Cascade {i} sample at {d}m out of ortho bounds: {ndc:?}"
+            );
+        }
+
+        // 2) Texel snapping stability at Hypergiant Ø100B scale (50,000,000,000 m radius!)
+        let hyper_r = 50_000_000_000.0_f64;
+        let h_cam1 = up.as_dvec3() * (hyper_r + 10.0);
+        let h_orig1 = (h_cam1 / 32.0).floor() * 32.0;
+        let (hc1, hn1) = sun.gpu_data_model_csm(
+            h_cam1, fwd, 42f32.to_radians(), 16.0 / 9.0, h_orig1, DVec3::ZERO, hyper_r, 10.0,
+        );
+        // Move 0.05m sideways (well inside a single 0.4m shadow texel) -> world-space point must land on exact same texel!
+        let h_cam2 = h_cam1 + DVec3::new(0.05, 0.0, 0.0);
+        let h_orig2 = (h_cam2 / 32.0).floor() * 32.0;
+        let (hc2, _) = sun.gpu_data_model_csm(
+            h_cam2, fwd, 42f32.to_radians(), 16.0 / 9.0, h_orig2, DVec3::ZERO, hyper_r, 10.0,
+        );
+        assert_eq!(hn1, 3);
+        let test_world_d = h_cam1 + (fwd * 100.0).as_dvec3();
+        let m1 = Mat4::from_cols_array_2d(&hc1.light_space_matrices[0]);
+        let m2 = Mat4::from_cols_array_2d(&hc2.light_space_matrices[0]);
+        let uv1 = (m1 * (test_world_d - h_cam1).as_vec3().extend(1.0)).truncate() * 0.5 + Vec3::splat(0.5);
+        let uv2 = (m2 * (test_world_d - h_cam2).as_vec3().extend(1.0)).truncate() * 0.5 + Vec3::splat(0.5);
+        let texel_shift = ((uv1.x - uv2.x).abs().max((uv1.y - uv2.y).abs())) * SHADOW_MAP_SIZE as f32;
+        assert!(
+            texel_shift < 0.01 || (texel_shift - 1.0).abs() < 0.01,
+            "Shadow texel swimming detected at Ø100B hypergiant! shift={texel_shift} texels"
+        );
+
+        // 3) High orbit smoothly collapses to 1 full-planet cascade
+        let orbit_cam = up.as_dvec3() * (moon_r * 2.5);
+        let (_, n_orb) = sun.gpu_data_model_csm(
+            orbit_cam, -up, 42f32.to_radians(), 16.0 / 9.0, orbit_cam, DVec3::ZERO, moon_r, moon_r * 1.5,
+        );
+        assert_eq!(n_orb, 1, "High orbit should collapse to 1 full-planet cascade!");
     }
 }

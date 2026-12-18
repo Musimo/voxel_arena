@@ -119,23 +119,25 @@ void main() {
     // 17-sample circular solar-disc occlusion test against the scene depth buffer!
     // Smoothly extinguishes the Sun halo, diffraction starburst & all lens ghosts when geometry
     // (Moon, crater rim, asteroid, station, terrain) eclipses the light source!
+    // Reversed-Z occlusion test: sky / infinite Sun = 0.0, foreground geometry > 0.0 (near = 1.0).
+    // Sample is unoccluded (open) iff scene depth <= src_depth + depth_bias.
     vec2 src_uv = pc.source_params.xy * 0.5 + 0.5;
     float src_depth = pc.occl_params.x;
     float disc_ry = pc.occl_params.y;
     float depth_bias = pc.occl_params.z;
-    float thresh = src_depth - depth_bias;
+    float thresh = src_depth + depth_bias;
     vec2 disc_r = vec2(disc_ry / aspect, disc_ry);
 
     float open_w = 0.0;
     float total_w = 2.0;
-    if (texture(depth_tex, clamp(src_uv, vec2(0.0005), vec2(0.9995))).r >= thresh) {
+    if (texture(depth_tex, clamp(src_uv, vec2(0.0005), vec2(0.9995))).r <= thresh) {
         open_w += 2.0;
     }
     // Inner ring (6 samples at 0.48 * R)
     for (int i = 0; i < 6; ++i) {
         float a = float(i) * (TAU / 6.0) + 0.26;
         vec2 suv = clamp(src_uv + vec2(cos(a), sin(a)) * (disc_r * 0.48), vec2(0.0005), vec2(0.9995));
-        if (texture(depth_tex, suv).r >= thresh) {
+        if (texture(depth_tex, suv).r <= thresh) {
             open_w += 1.2;
         }
         total_w += 1.2;
@@ -144,7 +146,7 @@ void main() {
     for (int i = 0; i < 10; ++i) {
         float a = float(i) * (TAU / 10.0);
         vec2 suv = clamp(src_uv + vec2(cos(a), sin(a)) * (disc_r * 0.95), vec2(0.0005), vec2(0.9995));
-        if (texture(depth_tex, suv).r >= thresh) {
+        if (texture(depth_tex, suv).r <= thresh) {
             open_w += 1.0;
         }
         total_w += 1.0;
@@ -164,10 +166,10 @@ void main() {
     vec3 base_tint = pc.tint_starburst.rgb;
     float star_amt = pc.tint_starburst.a;
 
-    // Check whether THIS pixel is foreground geometry (prevents Sun halo bleeding over occluders!)
+    // Check whether THIS pixel is foreground geometry (in Reversed-Z, empty sky is 0.0 and any geometry > 0.0!)
     vec2 frag_uv = in_ndc * 0.5 + 0.5;
     float frag_depth = texture(depth_tex, frag_uv).r;
-    bool is_fg_geom = (pc.occl_params.w > 0.5) && (frag_depth < 0.9999);
+    bool is_fg_geom = (pc.occl_params.w > 0.5) && (frag_depth > 0.0);
     float halo_fg_mask = is_fg_geom ? 0.14 : 1.0;
 
     // Gentle attenuation when light source sits right at (0,0) so overlapping ghosts don't clip

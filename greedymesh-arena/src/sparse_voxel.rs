@@ -72,6 +72,8 @@ pub struct ClipmapLodConfig {
     pub clip_half: u32, // even, 16..=64 (e.g. 32 for wide/bombard, 48 for telephoto 42 deg!)
     /// Optional explicit minimum clipmap LOD level (0 = auto-compute from camera standoff so distant worlds never clip!).
     pub base_lod: u32,
+    /// Optional exact `f64` altitude above visible terrain beneath the camera (eliminates dead zones on giant planets!).
+    pub surf_alt_d: Option<f64>,
     /// Optional 5 inward camera-relative frustum planes `(left, right, bottom, top, near)` for
     /// GPU Frustum + Sphere-Horizon Culling (`w` = shadow margin scale >= 1.0).
     pub frustum: Option<([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4])>,
@@ -140,8 +142,14 @@ impl ClipmapLodConfig {
             scale_vox_d,
             clip_half,
             base_lod: 0,
+            surf_alt_d: None,
             frustum: Some((left, right_p, bottom, top, near)),
         }
+    }
+
+    pub fn with_surf_alt_d(mut self, surf_alt_d: f64) -> Self {
+        self.surf_alt_d = Some(surf_alt_d.max(0.0));
+        self
     }
 }
 /// Maximum active surface chunks in pool_chunks (524,288 * 4 KB = 2.0 GB VRAM).
@@ -219,11 +227,12 @@ impl LunarCubeSet {
             (storage_view, cube_view)
         };
 
-        let (base_disp_storage, base_disp_cube) = make_cube(Format::R16_SFLOAT);
+        // R32_SFLOAT (23-bit mantissa) for planetary heightfields -> 8,192x finer precision at multi-trillion-m scales!
+        let (base_disp_storage, base_disp_cube) = make_cube(Format::R32_SFLOAT);
         let (base_voro_storage, base_voro_cube) = make_cube(Format::R16G16_SFLOAT);
-        let (live_rad_storage, live_rad_cube) = make_cube(Format::R16_SFLOAT);
+        let (live_rad_storage, live_rad_cube) = make_cube(Format::R32_SFLOAT);
         let texels = (res as usize) * (res as usize) * 6;
-        let vram_bytes = texels * (2 + 4 + 2);
+        let vram_bytes = texels * (4 + 4 + 4);
         Self {
             res,
             base_disp_storage,
@@ -1040,9 +1049,10 @@ impl SparseVoxelPipeline {
     ) -> SparseFrameResult {
         self.ensure_virtual_capacity(dims, vox.vert_count() as usize, lod);
 
+        let mut cur_lod = lod;
         for attempt in 0..10 {
             let (vox_time, mesh_time, c, floating_origin_d, base_lod) =
-                self.run_once(vox, dims, time, solid_mode, deform_enabled, lod);
+                self.run_once(vox, dims, time, solid_mode, deform_enabled, cur_lod);
 
             let alloc_count = c[0] as usize;
             let solid_count = c[2] as usize;
@@ -1087,6 +1097,16 @@ impl SparseVoxelPipeline {
                     self.grow_draw_meta(draw_meta_count + 4096);
                 }
                 continue;
+            }
+
+            // Self-healing Clipmap LOD expansion: if a giant planet (e.g. Ø5+ Tv) sits outside the
+            // 16-level window due to local terrain relief variance, expand `base_lod` immediately in the same frame!
+            if active_chunks == 0 && solid_count == 0 && base_lod < 40 && attempt < 8 {
+                if let Some(ref mut cfg) = cur_lod {
+                    cfg.base_lod = (base_lod + 4).min(40);
+                    self.clipmap_cache.valid = false;
+                    continue;
+                }
             }
 
             let face_ranges: [(u32, u32); 6] = std::array::from_fn(|f| {
@@ -1441,25 +1461,31 @@ impl SparseVoxelPipeline {
                 let base = if cfg.base_lod > 0 {
                     cfg.base_lod.min(40)
                 } else {
-                    // Auto-shift 16-level clipmap window upward when flying far from the planet (up to LOD 40..55 = 3,900 light-years!).
-                    // When close to the surface (cam_dist <= sc_d * 1.15), NEVER sacrifice 1-meter LOD 0 voxels at the
-                    // camera's feet to reach the occluded far side of a giant planet/star!
+                    // Auto-shift 16-level clipmap window upward from true surface altitude (up to LOD 40..55 = 3,900 light-years!).
+                    // Uses exact `surf_alt_d` (or conservative inner-basin estimate `0.80 * sc_d`) so giant planets
+                    // NEVER hit a dead zone when approaching from orbit down to 1-meter surface voxels!
                     let cam_dist = (cfg.cam_vox_d - mc_d).length();
-                    let outer_reach_b0 = ((ch * 32) as f64) * 32_768.0; // 2^15
-                    let min_base_for_reach = if cam_dist > sc_d * 1.15 {
-                        let dist_far = cam_dist + sc_d * 1.15;
-                        let reach_ratio = (dist_far * 1.25) / outer_reach_b0.max(1.0);
+                    let lod0_half_b0 = (ch * 32) as f64;
+                    let outer_reach_b0 = lod0_half_b0 * 32_768.0; // 2^15
+                    let dm = vox.preset().deform_mode();
+                    let r_surf_max = if dm == 4 || dm == 7 { sc_d * 0.96 } else { sc_d * 1.05 };
+                    let alt_d = cfg.surf_alt_d.unwrap_or_else(|| (cam_dist - r_surf_max).max(0.0));
+
+                    let dist_target = if cam_dist > r_surf_max * 1.25 {
+                        (cam_dist + r_surf_max) * 1.25
+                    } else {
+                        alt_d * 2.5
+                    };
+                    let min_base_for_reach = {
+                        let reach_ratio = dist_target / outer_reach_b0.max(1.0);
                         if reach_ratio > 1.0 {
                             (reach_ratio.log2().ceil() as u32).min(40)
                         } else {
                             0
                         }
-                    } else {
-                        0
                     };
                     let opt_base = if vox.bombard_active_bodies() == 0 {
-                        let dist_outer = (cam_dist - sc_d * 1.08).max(0.0);
-                        let ratio = (dist_outer * 0.45) / ((ch * 32) as f64).max(1.0);
+                        let ratio = (alt_d * 0.45) / lod0_half_b0.max(1.0);
                         if ratio > 1.0 {
                             (ratio.log2().floor() as u32).min(40)
                         } else {
@@ -1608,7 +1634,29 @@ impl SparseVoxelPipeline {
             model_mat
         };
         let model_to_voxel = eff_model_mat.to_cols_array_2d();
-        let inv_model_to_voxel = eff_model_mat.inverse().to_cols_array_2d();
+        // Analytical f64 inverse of `T(rel_c) * R * S(scale)` — NEVER overflows `f32::MAX` (3.4e38)!
+        // (`Mat4::inverse()` in f32 computes `s^2 * rel_c`, overflowing to NaN right around Ø8.68 Tv!)
+        let inv_model_to_voxel = if lod.is_some() {
+            let s0 = model_mat.x_axis.truncate().length().max(1e-6);
+            let r0 = (model_mat.x_axis.truncate() / s0).as_dvec3();
+            let r1 = (model_mat.y_axis.truncate() / s0).as_dvec3();
+            let r2 = (model_mat.z_axis.truncate() / s0).as_dvec3();
+            let inv_s = 1.0 / scale_vox_d;
+            let rel_c_d = model_center_d - floating_origin_d;
+            let c0 = glam::DVec3::new(r0.x, r1.x, r2.x) * inv_s;
+            let c1 = glam::DVec3::new(r0.y, r1.y, r2.y) * inv_s;
+            let c2 = glam::DVec3::new(r0.z, r1.z, r2.z) * inv_s;
+            let t_inv = -(c0 * rel_c_d.x + c1 * rel_c_d.y + c2 * rel_c_d.z);
+            glam::Mat4::from_cols(
+                glam::Vec4::new(c0.x as f32, c0.y as f32, c0.z as f32, 0.0),
+                glam::Vec4::new(c1.x as f32, c1.y as f32, c1.z as f32, 0.0),
+                glam::Vec4::new(c2.x as f32, c2.y as f32, c2.z as f32, 0.0),
+                glam::Vec4::new(t_inv.x as f32, t_inv.y as f32, t_inv.z as f32, 1.0),
+            )
+            .to_cols_array_2d()
+        } else {
+            eff_model_mat.inverse().to_cols_array_2d()
+        };
         let deform_mode = vox.preset().deform_mode();
         let (crater_count_a, crater_count_b) = vox.lunar_crater_counts();
         let analytic_lunar = matches!(deform_mode, 4 | 5 | 6 | 7) && crater_count_a > 0;
@@ -3447,7 +3495,7 @@ mod tests {
         );
         let cam_pos = center + glam::Vec3::new(radius * 2.2, radius * 1.1, radius * 2.2);
         let view = glam::Mat4::look_at_rh(cam_pos, center, glam::Vec3::Y);
-        let proj = glam::Mat4::perspective_rh(60f32.to_radians(), 2560.0 / 1440.0, 1.0, radius * 10.0);
+        let proj = crate::camera::Camera::perspective_infinite_reverse_vulkan(60f32.to_radians(), 2560.0 / 1440.0, 1.0);
         let mvp = vs::MVP_Data {
             model: glam::Mat4::IDENTITY.to_cols_array_2d(),
             view: view.to_cols_array_2d(),
@@ -3585,6 +3633,7 @@ mod tests {
                 scale_vox_d: None,
                 clip_half: 48,
                 base_lod: 0,
+                surf_alt_d: None,
                 frustum: None,
             }),
         );
@@ -3617,6 +3666,7 @@ mod tests {
                 scale_vox_d: None,
                 clip_half: 48,
                 base_lod: 0,
+                surf_alt_d: None,
                 frustum: None,
             }),
         );
@@ -3952,8 +4002,7 @@ mod tests {
             let lo = ((cam_d - orig_d) - hi_d).as_vec3();
             let view = glam::Mat4::look_to_rh(cam_rel, aim, glam::Vec3::Y);
             let near_p = (alt_m * 0.025).clamp(0.15, 1.0e12) as f32;
-            let far_p = (alt_m + scale_vox_d * 10.0).min(1.0e16) as f32;
-            let proj = glam::Mat4::perspective_rh(42f32.to_radians(), 16.0 / 9.0, near_p, far_p);
+            let proj = crate::camera::Camera::perspective_infinite_reverse_vulkan(42f32.to_radians(), 16.0 / 9.0, near_p);
             let mvp = vs::MVP_Data {
                 model: glam::Mat4::IDENTITY.to_cols_array_2d(),
                 view: view.to_cols_array_2d(),
@@ -4092,6 +4141,7 @@ mod tests {
                     scale_vox_d: None,
                     clip_half: 48,
                     base_lod: 0,
+                    surf_alt_d: None,
                     frustum: None,
                 }),
             );
@@ -4119,6 +4169,7 @@ mod tests {
                     scale_vox_d: None,
                     clip_half: 48,
                     base_lod: 0,
+                    surf_alt_d: None,
                     frustum: None,
                 }),
             );
@@ -4220,7 +4271,7 @@ mod tests {
             let (vm, mm, res) = measure_run(&mut sparse, &vox, &dims, lod_cfg);
             let view = glam::Mat4::look_at_rh(cam_pos, center, glam::Vec3::Y);
             let near_p = if close_up { 0.5 } else { (radius * 0.02).clamp(2.0, 50_000.0) };
-            let proj = glam::Mat4::perspective_rh(42f32.to_radians(), 2560.0 / 1440.0, near_p, radius * 12.0);
+            let proj = crate::camera::Camera::perspective_infinite_reverse_vulkan(42f32.to_radians(), 2560.0 / 1440.0, near_p);
             let mvp = vs::MVP_Data {
                 model: glam::Mat4::IDENTITY.to_cols_array_2d(),
                 view: view.to_cols_array_2d(),
@@ -4415,9 +4466,8 @@ mod tests {
             let hi_d = ((cam_d - orig_d) / 32.0).floor() * 32.0;
             let lo = ((cam_d - orig_d) - hi_d).as_vec3();
             let view = glam::Mat4::look_to_rh(cam_rel, look_dir, glam::Vec3::Y);
-            let near_p = (alt_m * 0.025).clamp(0.15, 50_000.0);
-            let mut proj = glam::Mat4::perspective_rh(42f32.to_radians(), 2560.0 / 1440.0, near_p, alt_m + scale_vox * 12.0);
-            proj.y_axis.y *= -1.0;
+            let near_p = (alt_m * 0.005).clamp(0.15, 50_000.0);
+            let proj = crate::camera::Camera::perspective_infinite_reverse_vulkan(42f32.to_radians(), 2560.0 / 1440.0, near_p);
             let mvp = vs::MVP_Data {
                 model: glam::Mat4::IDENTITY.to_cols_array_2d(),
                 view: view.to_cols_array_2d(),
@@ -4550,9 +4600,8 @@ mod tests {
             let hi_d = ((cam_d - orig_d) / 32.0).floor() * 32.0;
             let lo = ((cam_d - orig_d) - hi_d).as_vec3();
             let view = glam::Mat4::look_to_rh(cam_rel, look_dir, glam::Vec3::Y);
-            let near_p = (alt_m * 0.025).clamp(0.15, 50_000.0);
-            let mut proj = glam::Mat4::perspective_rh(42f32.to_radians(), 2560.0 / 1440.0, near_p, alt_m + scale_vox * 12.0);
-            proj.y_axis.y *= -1.0;
+            let near_p = (alt_m * 0.005).clamp(0.15, 50_000.0);
+            let proj = crate::camera::Camera::perspective_infinite_reverse_vulkan(42f32.to_radians(), 2560.0 / 1440.0, near_p);
             let mvp = vs::MVP_Data {
                 model: glam::Mat4::IDENTITY.to_cols_array_2d(),
                 view: view.to_cols_array_2d(),
@@ -4568,10 +4617,19 @@ mod tests {
                 size_z: dims.size_z as u32,
                 ao_enabled: 7,
             };
-            let mut sun_1c = sun.gpu_data_model(cam_rel, (alt_m * 6.0).clamp(1_500.0, scale_vox * 1.15));
-            sun_1c.sun_color = [center_rel.x, center_rel.y, center_rel.z, surf_r];
+            let (mut sun_csm, n_casc) = sun.gpu_data_model_csm(
+                cam_d,
+                look_dir,
+                42f32.to_radians(),
+                2560.0 / 1440.0,
+                orig_d,
+                center.as_dvec3(),
+                surf_r as f64,
+                alt_m as f64,
+            );
+            sun_csm.sun_color = [center_rel.x, center_rel.y, center_rel.z, surf_r];
 
-            // Legacy (mdi=None)
+            // Legacy (mdi=None, 3-cascade CSM)
             let mut lts = Vec::new();
             let mut ltr = Vec::new();
             for _ in 0..7 {
@@ -4580,10 +4638,10 @@ mod tests {
                     .render_shadow_map_with_mdi(
                         sync::now(vk.device.clone()).boxed(),
                         &res.buffers,
-                        &sun_1c,
+                        &sun_csm,
                         renderer.static_buffers.vertex_buffer.clone(),
                         renderer.static_buffers.index_buffer.clone(),
-                        1,
+                        n_casc,
                         None,
                     )
                     .then_signal_fence_and_flush().unwrap().wait(None).unwrap();
@@ -4598,7 +4656,7 @@ mod tests {
                         mvp,
                         &res.buffers,
                         &wi,
-                        &sun_1c,
+                        &sun_csm,
                         &shadow_sys,
                         None,
                         orig_d,
@@ -4609,16 +4667,16 @@ mod tests {
             lts.sort_by(|a, b| a.total_cmp(b));
             ltr.sort_by(|a, b| a.total_cmp(b));
 
-            // MDI + Two-Pass Hi-Z (2 warmup frames + 7 measured)
+            // MDI + Two-Pass Hi-Z + 3-Cascade CSM (2 warmup frames + 7 measured)
             renderer.reset_hiz_history();
             for _ in 0..2 {
                 let fs = shadow_sys.render_shadow_map_with_mdi(
                     sync::now(vk.device.clone()).boxed(),
                     &res.buffers,
-                    &sun_1c,
+                    &sun_csm,
                     renderer.static_buffers.vertex_buffer.clone(),
                     renderer.static_buffers.index_buffer.clone(),
-                    1,
+                    n_casc,
                     res.mdi.as_ref(),
                 );
                 renderer
@@ -4629,7 +4687,7 @@ mod tests {
                         mvp,
                         &res.buffers,
                         &wi,
-                        &sun_1c,
+                        &sun_csm,
                         &shadow_sys,
                         res.mdi.as_ref(),
                         orig_d,
@@ -4644,10 +4702,10 @@ mod tests {
                     .render_shadow_map_with_mdi(
                         sync::now(vk.device.clone()).boxed(),
                         &res.buffers,
-                        &sun_1c,
+                        &sun_csm,
                         renderer.static_buffers.vertex_buffer.clone(),
                         renderer.static_buffers.index_buffer.clone(),
-                        1,
+                        n_casc,
                         res.mdi.as_ref(),
                     )
                     .then_signal_fence_and_flush().unwrap().wait(None).unwrap();
@@ -4662,7 +4720,7 @@ mod tests {
                         mvp,
                         &res.buffers,
                         &wi,
-                        &sun_1c,
+                        &sun_csm,
                         &shadow_sys,
                         res.mdi.as_ref(),
                         orig_d,
@@ -4672,15 +4730,17 @@ mod tests {
             }
             mts.sort_by(|a, b| a.total_cmp(b));
             mtr.sort_by(|a, b| a.total_cmp(b));
-            let (_, shad_q) = shadow_sys.last_shadow_mdi_stats();
+            let pc = shadow_sys.last_shadow_mdi_per_cascade();
             let (_, _, _, p1_q, p2_q, occ_q) = renderer.last_hiz_mdi_stats();
             let leg_tot = lts[3] + ltr[3];
             let mdi_tot = mts[3] + mtr[3];
             println!(
-                "{:<20} | Quads={:>7} (ShadQ={:>5}K, VisQ={:>5}K+{}K, HiZOcc={:>4}K) | LEGACY: Shad={:>4.2} Rend={:>4.2} Tot={:>5.2}ms ({:>3.0} FPS) -> MDI+HiZ: Shad={:>4.2} Rend={:>4.2} Tot={:>5.2}ms ({:>3.0} FPS) [{:.2}x]",
+                "{:<20} | Quads={:>7} (CSM3={:>3}K/{:>4}K/{:>4}K, VisQ={:>5}K+{}K, HiZOcc={:>4}K) | LEGACY: Shad={:>5.2} Rend={:>4.2} Tot={:>5.2}ms ({:>3.0} FPS) -> MDI+CSM3: Shad={:>4.2} Rend={:>4.2} Tot={:>5.2}ms ({:>3.0} FPS) [{:.2}x]",
                 tag,
                 res.buffers.total_quads,
-                shad_q / 1000,
+                pc[0].1 / 1000,
+                pc[1].1 / 1000,
+                pc[2].1 / 1000,
                 p1_q / 1000,
                 p2_q / 1000,
                 occ_q / 1000,
@@ -5039,8 +5099,7 @@ mod tests {
             let hi_d = ((cam_d - orig_d) / 32.0).floor() * 32.0;
             let lo = ((cam_d - orig_d) - hi_d).as_vec3();
             let view = glam::Mat4::look_to_rh(cam_rel, look, glam::Vec3::Y);
-            let mut proj = glam::Mat4::perspective_rh(42f32.to_radians(), 16.0 / 9.0, 2.5, scale_d as f32 * 10.0);
-            proj.y_axis.y *= -1.0;
+            let proj = crate::camera::Camera::perspective_infinite_reverse_vulkan(42f32.to_radians(), 16.0 / 9.0, 0.25);
             let mvp = vs::MVP_Data {
                 model: glam::Mat4::IDENTITY.to_cols_array_2d(),
                 view: view.to_cols_array_2d(),
@@ -5101,5 +5160,200 @@ mod tests {
         assert!(p1_q < tot1, "Backface + frustum + Hi-Z should cull quads before vertex shader!");
         assert!(occ_q > 0, "Steady surface view should have Hi-Z occluded chunks behind craters/horizon!");
         assert!(rp2_d > 0 && rp2_q > 0, "Sudden 35-deg pan must trigger Pass-2 disocclusion catch-up!");
+    }
+
+    #[test]
+    fn giant_planet_continuous_approach_never_disappears() {
+        use crate::animations::mesh_voxelizer::MeteorBombardState;
+        use crate::chunk_renderer::ChunkRenderer;
+        use crate::shaders::vs;
+        use crate::sun::{ShadowMapSystem, Sun};
+        use crate::types::WorldInfoGpu;
+        use vulkano::format::Format;
+        use vulkano::image::{Image, ImageCreateInfo, ImageType, ImageUsage, view::ImageView};
+        use vulkano::memory::allocator::AllocationCreateInfo;
+
+        let vk = HeadlessVulkan::new();
+        let mesh = build_preset_mesh(PolyModelPreset::LunarBombardment);
+        let mut vox = MeshVoxelizerAnimation::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &mesh,
+        );
+        let dims = WorldDimensions::new(8, 6, 8);
+        let bombard = MeteorBombardState::new();
+        let (bg, nb) = bombard.to_gpu();
+        vox.set_bombard_data(&bg, nb);
+
+        let mut sparse = SparseVoxelPipeline::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            &dims,
+        );
+        let mut renderer = ChunkRenderer::new(
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+            Format::B8G8R8A8_UNORM,
+        );
+        let mut shadow_sys = ShadowMapSystem::new(
+            vk.device.clone(),
+            vk.queue.clone(),
+            vk.memory_allocator.clone(),
+        );
+        let color_img = ImageView::new_default(
+            Image::new(
+                vk.memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::B8G8R8A8_UNORM,
+                    extent: [640, 360, 1],
+                    usage: ImageUsage::COLOR_ATTACHMENT,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let depth_img = ImageView::new_default(
+            Image::new(
+                vk.memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::D32_SFLOAT,
+                    extent: [640, 360, 1],
+                    usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::SAMPLED,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sun = Sun::new();
+        let up_n = glam::Vec3::new(0.36, 0.88, 0.31).normalize();
+        let look_down = -up_n;
+        let right = look_down.cross(glam::Vec3::Y).normalize_or_zero();
+
+        // Test full descent & orbit stand-off on Sun (Ø1.39B), Hypergiant (Ø100B), Ø5.28 Tv, and Ø8.68 Tv!
+        for &(scale_d, name) in &[
+            (790_000_000.0_f64, "Sun Ø1.39B"),
+            (56_800_000_000.0_f64, "Hypergiant Ø100B"),
+            (3_000_000_000_000.0_f64, "Pluto-Orbit Ø5.28 Tv"),
+            (4_930_000_000_000.0_f64, "Kuiper-Belt Ø8.68 Tv"),
+        ] {
+            vox.set_radius_voxels(Some(scale_d as f32));
+            let surf_r_d = scale_d * bombard.surface_r_model_world(up_n) as f64;
+            // Above cubemap bilinear tolerance (`0.0012 * scale`) so the test camera stays above the GPU surface
+            let safe_low = (scale_d * 0.0015).max(10.0);
+            let alts = [
+                surf_r_d * 4.0,
+                surf_r_d * 2.0,
+                surf_r_d * 0.25,
+                surf_r_d * 0.15,
+                surf_r_d * 0.05,
+                surf_r_d * 0.01,
+                safe_low,
+            ];
+            for &alt in &alts {
+                let cam_d = up_n.as_dvec3() * (surf_r_d + alt);
+                let lod_cfg = Some(
+                    ClipmapLodConfig::with_frustum_d(
+                        cam_d,
+                        Some(glam::DVec3::ZERO),
+                        Some(scale_d),
+                        32,
+                        look_down,
+                        right,
+                        42f32.to_radians(),
+                        16.0 / 9.0,
+                        sun.direction(),
+                    )
+                    .with_surf_alt_d(alt),
+                );
+                let res = sparse.voxelize_and_mesh_lod(&vox, &dims, 1.0, true, true, lod_cfg);
+                assert!(
+                    res.buffers.total_quads > 500,
+                    "{name} disappeared at alt={alt:.0}m! base_lod={} quads={}",
+                    res.base_lod,
+                    res.buffers.total_quads
+                );
+                let orig_d = res.floating_origin_d;
+                let cam_rel = (cam_d - orig_d).as_vec3();
+                let hi_d = ((cam_d - orig_d) / 32.0).floor() * 32.0;
+                let lo = ((cam_d - orig_d) - hi_d).as_vec3();
+                let view = glam::Mat4::look_to_rh(cam_rel, look_down, glam::Vec3::Y);
+                let near_p = (alt * 1.0e-5).clamp(0.15, 1.0e6) as f32;
+                let proj = crate::camera::Camera::perspective_infinite_reverse_vulkan(
+                    42f32.to_radians(),
+                    16.0 / 9.0,
+                    near_p,
+                );
+                let mvp = vs::MVP_Data {
+                    model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    view: view.to_cols_array_2d(),
+                    projection: proj.to_cols_array_2d(),
+                    camera_pos: [hi_d.x as f32, hi_d.y as f32, hi_d.z as f32, 0.0],
+                    tint_color: [0.85, 0.85, 0.85, 0.0],
+                    clip_params: [-1.0, 0.0, 0.0, 7.0],
+                    camera_pos_lo: [lo.x, lo.y, lo.z, 0.0],
+                };
+                let wi = WorldInfoGpu {
+                    size_x: dims.size_x as u32,
+                    size_y: dims.size_y as u32,
+                    size_z: dims.size_z as u32,
+                    ao_enabled: 7,
+                };
+                let (mut sun_csm, n_casc) = sun.gpu_data_model_csm(
+                    cam_d,
+                    look_down,
+                    42f32.to_radians(),
+                    16.0 / 9.0,
+                    orig_d,
+                    glam::DVec3::ZERO,
+                    surf_r_d,
+                    alt,
+                );
+                let center_rel = (-orig_d).as_vec3();
+                sun_csm.sun_color = [center_rel.x, center_rel.y, center_rel.z, surf_r_d as f32];
+                let fs = shadow_sys.render_shadow_map_with_mdi(
+                    sync::now(vk.device.clone()).boxed(),
+                    &res.buffers,
+                    &sun_csm,
+                    renderer.static_buffers.vertex_buffer.clone(),
+                    renderer.static_buffers.index_buffer.clone(),
+                    n_casc,
+                    res.mdi.as_ref(),
+                );
+                renderer
+                    .render_with_mdi(
+                        fs,
+                        color_img.clone(),
+                        depth_img.clone(),
+                        mvp,
+                        &res.buffers,
+                        &wi,
+                        &sun_csm,
+                        &shadow_sys,
+                        res.mdi.as_ref(),
+                        orig_d,
+                    )
+                    .then_signal_fence_and_flush()
+                    .unwrap()
+                    .wait(None)
+                    .unwrap();
+                let (_, _, _, p1_q, p2_q, _) = renderer.last_hiz_mdi_stats();
+                assert!(
+                    p1_q + p2_q > 200,
+                    "{name} culled to 0 visible quads by MDI/Hi-Z at alt={alt:.0}m! base_lod={} tot={} vis={}+{}",
+                    res.base_lod,
+                    res.buffers.total_quads,
+                    p1_q,
+                    p2_q
+                );
+            }
+        }
     }
 }

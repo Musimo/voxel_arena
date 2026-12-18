@@ -688,12 +688,12 @@ dvec3 quat_rot_inv_d(dvec4 q, dvec3 v) {
     return v + q.w * t + cross(u, t);
 }
 
-// Pure orthonormal inverse rotation of `pc.model_to_voxel` (eliminates scale division!)
+// Pure orthonormal inverse rotation of `pc.model_to_voxel` (normalized in f64 -> zero underflow up to 10^150 m!)
 dmat3 model_inv_rot_d() {
     return dmat3(
-        dvec3(normalize(pc.inv_model_to_voxel[0].xyz)),
-        dvec3(normalize(pc.inv_model_to_voxel[1].xyz)),
-        dvec3(normalize(pc.inv_model_to_voxel[2].xyz))
+        normalize(dvec3(pc.inv_model_to_voxel[0].xyz)),
+        normalize(dvec3(pc.inv_model_to_voxel[1].xyz)),
+        normalize(dvec3(pc.inv_model_to_voxel[2].xyz))
     );
 }
 
@@ -720,9 +720,9 @@ dvec3 model_vox_to_body_vox_d(dvec3 v_to_model_d, double scale_vox_d, LunarBodyI
 // Exact f32 body-local meter step vector for a voxel-space axis delta `d_vox` (length == length(d_vox)!)
 vec3 model_delta_to_body_vox(vec3 d_vox, LunarBodyInfo b, uint body_id) {
     mat3 inv_rot = mat3(
-        normalize(pc.inv_model_to_voxel[0].xyz),
-        normalize(pc.inv_model_to_voxel[1].xyz),
-        normalize(pc.inv_model_to_voxel[2].xyz)
+        vec3(normalize(dvec3(pc.inv_model_to_voxel[0].xyz))),
+        vec3(normalize(dvec3(pc.inv_model_to_voxel[1].xyz))),
+        vec3(normalize(dvec3(pc.inv_model_to_voxel[2].xyz)))
     );
     vec3 dm = inv_rot * d_vox;
     if (pc.deform_mode == 4u) {

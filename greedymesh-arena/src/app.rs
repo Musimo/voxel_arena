@@ -602,8 +602,9 @@ impl App {
             self.camera.set_position_d(pos_d);
             self.camera.pitch = look_dir.y.asin();
             self.camera.yaw = look_dir.z.atan2(look_dir.x);
-            self.camera.near = (alt_d * 0.015).clamp(0.15, 1.0e12) as f32;
-            self.camera.far = (wx_d * 6.0 * fov_scale).max(10_000.0).min(1.0e16) as f32;
+            // Reversed-Z Infinite Far: no far plane at all; keep near tight (`0.15m` near surface!)
+            self.camera.near = (alt_d * 0.005).clamp(0.15, 1.0e12) as f32;
+            self.camera.far = f32::INFINITY;
             self.camera.speed = (alt_d * 0.65).clamp(60.0, 1.0e12) as f32;
             return;
         }
@@ -617,8 +618,8 @@ impl App {
         self.camera.set_position_d(pos_d);
         self.camera.pitch = dir.y.asin();
         self.camera.yaw = dir.z.atan2(dir.x);
-        self.camera.near = (wx_d * 0.002).clamp(0.15, 1.0e12) as f32;
-        self.camera.far = (wx_d * 6.0 * fov_scale).max(10_000.0).min(1.0e16) as f32;
+        self.camera.near = (wx_d * 0.001).clamp(0.15, 1.0e12) as f32;
+        self.camera.far = f32::INFINITY;
         self.camera.speed = (wx_d * 0.55 * fov_scale.sqrt()).clamp(60.0, 1.0e12) as f32;
     }
 
@@ -630,11 +631,63 @@ impl App {
         self.model_mode && self.sparse_voxel.is_some()
     }
 
+    /// Exact `f64` altitude of the camera above the visible planetary/model surface beneath it.
+    fn compute_model_surf_dist_d(&self, center_d: DVec3, scale_vox_d: f64, orig_d: DVec3) -> f64 {
+        let rel_cam_d = self.camera.position_d - center_d;
+        let rel_len_d = rel_cam_d.length();
+        let rel_dir = (rel_cam_d / rel_len_d.max(1e-6)).as_vec3();
+        match self.model_preset {
+            PolyModelPreset::CrateredMoon => {
+                let surf_r = scale_vox_d * MeteorBombardState::base_surface_r_model(rel_dir) as f64;
+                (rel_len_d - surf_r).max(0.5)
+            }
+            PolyModelPreset::LunarBombardment => {
+                let surf_r = scale_vox_d * self.moon_bombard.surface_r_model_world(rel_dir) as f64;
+                let mut d_min = (rel_len_d - surf_r).max(0.5);
+                for b in &self.moon_bombard.bodies {
+                    if b.active {
+                        let bp_d = center_d + b.pos_model.as_dvec3() * scale_vox_d;
+                        let db = (self.camera.position_d - bp_d).length()
+                            - b.radius_vox as f64 * 1.7;
+                        d_min = d_min.min(db.max(0.5));
+                    }
+                }
+                d_min
+            }
+            PolyModelPreset::MoonSandbox => {
+                let ca_d = center_d + self.moon_sandbox.pos_a.as_dvec3() * scale_vox_d;
+                let cb_d = center_d + self.moon_sandbox.pos_b.as_dvec3() * scale_vox_d;
+                let da = (self.camera.position_d - ca_d).length() - scale_vox_d * 0.42;
+                let db = (self.camera.position_d - cb_d).length()
+                    - scale_vox_d * 0.24 * self.moon_sandbox.scale_b as f64;
+                da.min(db).max(0.5)
+            }
+            PolyModelPreset::MoonCollision => {
+                if let Some(vox) = &self.mesh_voxelizer {
+                    let (_, ca, cb, rb, _) = vox.collision_impact_world_pos_rel(
+                        self.animation_time,
+                        center_d,
+                        orig_d,
+                        scale_vox_d,
+                    );
+                    let cam_rel = (self.camera.position_d - orig_d).as_vec3();
+                    let da = (cam_rel - ca).length() as f64 - scale_vox_d * 0.44;
+                    let db = (cam_rel - cb).length() as f64 - rb as f64 * 1.2;
+                    da.min(db).max(0.5)
+                } else {
+                    (rel_len_d - scale_vox_d * 0.5).max(0.5)
+                }
+            }
+            PolyModelPreset::CustomObj => (rel_len_d - scale_vox_d * 1.1).max(0.5),
+        }
+    }
+
     fn active_lod_config(&self) -> Option<ClipmapLodConfig> {
         if !self.model_lod {
             return None;
         }
         let (center_d, scale_vox_d) = self.active_model_center_and_scale_d();
+        let surf_alt_d = self.compute_model_surf_dist_d(center_d, scale_vox_d, self.last_floating_origin_d);
         // Telephoto 42 deg -> clip_half=48 (~1.2 px/vox at 2K, crisp & fast close-ups!);
         // Mode 4 1:1 Real Moon low-orbit -> clip_half=32 (2.25x fewer horizon chunks -> buttery 60-150+ FPS!);
         // Wide 75 deg -> clip_half=32 (~1.1 px/vox at 2K!).
@@ -645,17 +698,20 @@ impl App {
         } else {
             32
         };
-        Some(ClipmapLodConfig::with_frustum_d(
-            self.camera.position_d,
-            Some(center_d),
-            Some(scale_vox_d),
-            clip_half,
-            self.camera.forward(),
-            self.camera.right(),
-            self.camera.fov,
-            self.camera.aspect_ratio,
-            self.sun.direction(),
-        ))
+        Some(
+            ClipmapLodConfig::with_frustum_d(
+                self.camera.position_d,
+                Some(center_d),
+                Some(scale_vox_d),
+                clip_half,
+                self.camera.forward(),
+                self.camera.right(),
+                self.camera.fov,
+                self.camera.aspect_ratio,
+                self.sun.direction(),
+            )
+            .with_surf_alt_d(surf_alt_d),
+        )
     }
 
     fn compute_ao_flags(&self) -> u32 {
@@ -692,8 +748,8 @@ impl App {
         self.camera.translate(new_center - old_center);
         let wx = (new_xz * 32) as f32;
         let fov_scale = std::f32::consts::FRAC_PI_4.tan() / (self.camera.fov * 0.5).tan();
-        self.camera.near = (wx * 0.002).clamp(0.15, 50_000.0);
-        self.camera.far = (wx * 5.0 * fov_scale).max(10000.0);
+        self.camera.near = (wx * 0.001).clamp(0.15, 50_000.0);
+        self.camera.far = f32::INFINITY;
         self.camera.speed = (wx * 0.55 * fov_scale.sqrt()).clamp(60.0, 15_000_000.0);
 
         if self.sparse_voxel.is_some() {
@@ -834,8 +890,26 @@ impl App {
 
         if self.is_floating_lod_active() {
             // Infinite Floating-Origin LOD path: ZERO grid reallocation, ZERO usize chunk-cap ceiling!
+            let old_radius_d = base_r * old_scale;
             self.model_scale = clamped_scale;
             let scale_ratio = clamped_scale / old_scale;
+            // Prevent an expanding giant planet from swallowing the camera inside its solid interior!
+            let rel_cam = self.camera.position_d;
+            let rel_len = rel_cam.length();
+            if rel_len > 1e-6 && matches!(self.model_preset, PolyModelPreset::CrateredMoon | PolyModelPreset::LunarBombardment) {
+                let dir = (rel_cam / rel_len).as_vec3();
+                let surf_r_m = if self.model_preset == PolyModelPreset::LunarBombardment {
+                    self.moon_bombard.surface_r_model_world(dir) as f64
+                } else {
+                    MeteorBombardState::base_surface_r_model(dir) as f64
+                };
+                let old_alt = (rel_len - old_radius_d * surf_r_m).max(20.0);
+                let new_surf_r = radius_d * surf_r_m;
+                let min_cam_r = new_surf_r + old_alt.min(new_surf_r * 0.05).max(20.0);
+                if rel_len < min_cam_r {
+                    self.camera.set_position_d(dir.as_dvec3() * min_cam_r);
+                }
+            }
             self.camera.speed = (self.camera.speed as f64 * scale_ratio).clamp(0.25, 1.0e13) as f32;
             if let Some(vox) = &mut self.mesh_voxelizer {
                 vox.set_scale(clamped_scale.min(1.0e30) as f32);
@@ -2318,9 +2392,6 @@ impl App {
             return;
         }
 
-        let is_floating_lod = self.is_floating_lod_active();
-        let (model_center_d, model_scale_vox_d) = self.active_model_center_and_scale_d();
-
         let vulkan = match &mut self.vulkan {
             Some(v) => v,
             None => return,
@@ -2410,6 +2481,21 @@ impl App {
 
         let is_floating_lod = self.is_floating_lod_active();
         let (model_center_d, model_scale_vox_d) = self.active_model_center_and_scale_d();
+        let orig_d = if is_floating_lod {
+            self.last_floating_origin_d
+        } else {
+            DVec3::ZERO
+        };
+        let model_surf_dist_d = if self.model_mode {
+            let d = self.compute_model_surf_dist_d(model_center_d, model_scale_vox_d, orig_d);
+            // Reversed-Z Infinite Far (`D32_SFLOAT`): uniform precision from 0.15m to 10^15m!
+            // Keep `near` tiny so it NEVER clips terrain even when CPU/GPU heightfields differ slightly at multi-Tv scale!
+            self.camera.near = (d * 1.0e-5).clamp(0.15, 1.0e6) as f32;
+            self.camera.far = f32::INFINITY;
+            d
+        } else {
+            1000.0_f64
+        };
 
         let vulkan = match &mut self.vulkan {
             Some(v) => v,
@@ -2446,85 +2532,24 @@ impl App {
             self.recreate_swapchain = true;
         }
 
-        let orig_d = if is_floating_lod {
-            self.last_floating_origin_d
-        } else {
-            DVec3::ZERO
-        };
-
-        // Compute exact f64 surface distance FIRST so BOTH shadow frustum AND near/far clip planes
-        // stay razor-sharp from 1 m above a 100B m hypergiant out to 100M km deep space!
-        let mut model_surf_dist_d = 1000.0_f64;
-        if self.model_mode {
-            let (center_d, scale_vox_d) = (model_center_d, model_scale_vox_d);
-            let fov_scale = (std::f32::consts::FRAC_PI_4.tan() / (self.camera.fov * 0.5).tan()) as f64;
-            let rel_cam_d = self.camera.position_d - center_d;
-            let rel_len_d = rel_cam_d.length();
-            let rel_dir = (rel_cam_d / rel_len_d.max(1e-6)).as_vec3();
-            model_surf_dist_d = match self.model_preset {
-                PolyModelPreset::CrateredMoon => {
-                    let surf_r = scale_vox_d
-                        * MeteorBombardState::base_surface_r_model(rel_dir) as f64;
-                    (rel_len_d - surf_r).max(0.5)
-                }
-                PolyModelPreset::LunarBombardment => {
-                    let surf_r = scale_vox_d
-                        * self.moon_bombard.surface_r_model_world(rel_dir) as f64;
-                    let mut d_min = (rel_len_d - surf_r).max(0.5);
-                    for b in &self.moon_bombard.bodies {
-                        if b.active {
-                            let bp_d = center_d + b.pos_model.as_dvec3() * scale_vox_d;
-                            let db = (self.camera.position_d - bp_d).length()
-                                - b.radius_vox as f64 * 1.7;
-                            d_min = d_min.min(db.max(0.5));
-                        }
-                    }
-                    d_min
-                }
-                PolyModelPreset::MoonSandbox => {
-                    let ca_d = center_d + self.moon_sandbox.pos_a.as_dvec3() * scale_vox_d;
-                    let cb_d = center_d + self.moon_sandbox.pos_b.as_dvec3() * scale_vox_d;
-                    let da = (self.camera.position_d - ca_d).length() - scale_vox_d * 0.42;
-                    let db = (self.camera.position_d - cb_d).length()
-                        - scale_vox_d * 0.24 * self.moon_sandbox.scale_b as f64;
-                    da.min(db).max(0.5)
-                }
-                PolyModelPreset::MoonCollision => {
-                    if let Some(vox) = &self.mesh_voxelizer {
-                        let (_, ca, cb, rb, _) = vox.collision_impact_world_pos_rel(
-                            self.animation_time,
-                            center_d,
-                            orig_d,
-                            scale_vox_d,
-                        );
-                        let cam_rel = (self.camera.position_d - orig_d).as_vec3();
-                        let da = (cam_rel - ca).length() as f64 - scale_vox_d * 0.44;
-                        let db = (cam_rel - cb).length() as f64 - rb as f64 * 1.2;
-                        da.min(db).max(0.5)
-                    } else {
-                        (rel_len_d - scale_vox_d * 0.5).max(0.5)
-                    }
-                }
-                PolyModelPreset::CustomObj => (rel_len_d - scale_vox_d * 1.1).max(0.5),
-            };
-            self.camera.near = (model_surf_dist_d * 0.025).clamp(0.15, 1.0e12) as f32;
-            self.camera.far = (model_surf_dist_d + scale_vox_d * 10.0 * fov_scale)
-                .max(10_000.0)
-                .min(1.0e16) as f32;
-        }
-
-        let mut sun_data = if self.model_mode {
+        let (mut sun_data, active_cascades) = if self.model_mode {
             let (center_d, scale_vox_d) = (model_center_d, model_scale_vox_d);
             let planet_r_d = scale_vox_d
                 * match self.model_preset {
                     PolyModelPreset::CrateredMoon | PolyModelPreset::LunarBombardment => 1.05,
                     _ => 1.35,
                 };
-            if is_floating_lod && model_surf_dist_d < planet_r_d * 0.25 {
-                // Close-up surface shadow cascade centered on camera (crisp crater/boulder shadows on any star!)
-                let cam_rel = (self.camera.position_d - orig_d).as_vec3();
-                let local_r = (model_surf_dist_d * 6.0).clamp(1_500.0, planet_r_d * 1.18) as f32;
-                self.sun.gpu_data_model(cam_rel, local_r)
+            if is_floating_lod {
+                self.sun.gpu_data_model_csm(
+                    self.camera.position_d,
+                    self.camera.forward(),
+                    self.camera.fov,
+                    self.camera.aspect_ratio,
+                    orig_d,
+                    center_d,
+                    planet_r_d,
+                    model_surf_dist_d,
+                )
             } else {
                 let center_rel = (center_d - orig_d).as_vec3();
                 let grid_r = self
@@ -2533,13 +2558,16 @@ impl App {
                     .map(|d| (d.size_x.max(d.size_y).max(d.size_z) * 16) as f64)
                     .unwrap_or(0.0);
                 let scene_r = planet_r_d.max(grid_r) as f32;
-                self.sun.gpu_data_model(center_rel, scene_r)
+                (self.sun.gpu_data_model(center_rel, scene_r), 1)
             }
         } else {
-            self.sun.gpu_data(
-                self.camera.position,
-                self.camera.forward(),
-                self.camera.aspect_ratio,
+            (
+                self.sun.gpu_data(
+                    self.camera.position,
+                    self.camera.forward(),
+                    self.camera.aspect_ratio,
+                ),
+                3,
             )
         };
         if !self.shadows_enabled {
@@ -2645,7 +2673,6 @@ impl App {
         };
 
         self.bench.begin_phase();
-        let active_cascades = if self.model_mode { 1 } else { 3 };
         let mdi_ref = if self.model_mode {
             self.last_mdi.as_ref()
         } else {
